@@ -1,0 +1,26 @@
+[package]
+name = "tool-lattice"
+version = "0.0.8"
+edition = "2021"
+license = "MIT"
+description = "Model-agnostic mathematical tool management, logic-gated Goldilocks working-set optimization, compact schema compilation, KV-cache-stable wire commitment, and zero-trust security kernel for AI agent harnesses."
+
+[lib]
+name = "tool_lattice"
+path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "tool-lattice"
+path = "src/main.rs"
+
+[dependencies]
+# Intentionally zero external dependencies in the core engine:
+# - Instant offline compilation & zero supply-chain attack surface
+# - Embeddable in any Rust agent harness, FFI, or WASM target
+# - Pure, inspectable mathematical algorithms (SHA-256, BM25+, Submodular Goldilocks, Horn Logic, IFC)
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

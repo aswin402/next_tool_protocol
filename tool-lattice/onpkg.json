@@ -1,0 +1,69 @@
+{
+  "agent_instructions": {
+    "active_skills": [
+      "rust.md"
+    ],
+    "docs_directory": "onpkg_docs/"
+  },
+  "architecture": {
+    "entrypoint": "src/main.rs",
+    "library": "src/lib.rs"
+  },
+  "packages": {
+    "added_by_agent": [],
+    "core": []
+  },
+  "project": {
+    "name": "tool-lattice",
+    "package_manager": "forge",
+    "runtime": "rust",
+    "stack": "rust-cli"
+  },
+  "scripts": {
+    "build": "just build-release",
+    "dev": "just demo",
+    "test": "just test",
+    "lint": "just lint",
+    "bench": "just bench",
+    "eval-live": "just eval-live",
+    "eval-protocols": "just eval-protocols",
+    "eval-mcp-agent": "just eval-mcp-agent",
+    "eval-online": "just eval-online",
+    "eval-codemode": "just eval-codemode",
+    "eval-ffi": "just eval-ffi",
+    "eval-embedders": "just eval-embedders",
+    "eval-live-paraphrase": "just eval-live-paraphrase",
+    "eval-delegation": "just eval-delegation",
+    "eval-skills": "just eval-skills",
+    "eval-server": "just eval-server",
+    "eval-live-v006": "just eval-live-v006",
+    "eval-federation": "just eval-federation",
+    "eval-live-v007": "just eval-live-v007",
+    "eval-approvals": "just eval-approvals",
+    "eval-prefetch": "just eval-prefetch",
+    "eval-telemetry": "just eval-telemetry",
+    "eval-live-v008": "just eval-live-v008",
+    "eval-wasm": "just eval-wasm",
+    "serve": "just serve",
+    "build-wasm": "just build-wasm"
+  },
+  "sources": {
+    "directories": [
+      "src",
+      "docs",
+      "tests"
+    ],
+    "file_patterns": [
+      "*.md",
+      "*.rs",
+      "*.toml",
+      "justfile"
+    ],
+    "files": [
+      "Cargo.toml",
+      "README.md",
+      "src/lib.rs",
+      "src/main.rs"
+    ]
+  }
+}

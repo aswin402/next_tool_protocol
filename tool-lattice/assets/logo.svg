@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ToolLattice Logo">
+  <defs>
+    <!-- Obsidian Badge Surface -->
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A" />
+      <stop offset="55%" stop-color="#0B1120" />
+      <stop offset="100%" stop-color="#060A14" />
+    </linearGradient>
+
+    <!-- Metallic Rim -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.7" />
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.9" />
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.8" />
+    </linearGradient>
+
+    <!-- Cyan-Indigo Lattice Edges -->
+    <linearGradient id="latticeEdge" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="50%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+
+    <!-- Rust-Copper Forged Core -->
+    <linearGradient id="rustCore" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FDBA74" />
+      <stop offset="45%" stop-color="#F97316" />
+      <stop offset="100%" stop-color="#C2410C" />
+    </linearGradient>
+
+    <!-- Soft Ambient Glows -->
+    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.42" />
+      <stop offset="55%" stop-color="#22D3EE" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#0B1120" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="nodeCyan" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#ECFEFF" />
+      <stop offset="45%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </radialGradient>
+
+    <radialGradient id="nodeIndigo" cx="35%" cy="35%" r="65%">
+      <stop offset="0%" stop-color="#EEF2FF" />
+      <stop offset="45%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#4338CA" />
+    </radialGradient>
+  </defs>
+
+  <!-- Rounded Obsidian Container -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bgGrad)" stroke="url(#rimGrad)" stroke-width="3.5" />
+
+  <!-- Ambient Core Aura -->
+  <circle cx="128" cy="128" r="96" fill="url(#coreGlow)" />
+
+  <!-- Zero-Trust Outer Hexagonal Shield Frame -->
+  <polygon
+    points="128,28 214,78 214,178 128,228 42,178 42,78"
+    fill="none"
+    stroke="#1E293B"
+    stroke-width="2.5"
+    stroke-linejoin="round"
+  />
+  <polygon
+    points="128,36 207,82 207,174 128,220 49,174 49,82"
+    fill="none"
+    stroke="url(#latticeEdge)"
+    stroke-opacity="0.28"
+    stroke-width="1.5"
+    stroke-dasharray="6 6"
+    stroke-linejoin="round"
+  />
+
+  <!-- Order-Theory Hasse Lattice Edges -->
+  <path d="M 128 52 L 66 128 L 128 204 L 190 128 Z" fill="none" stroke="url(#latticeEdge)" stroke-width="4" stroke-opacity="0.92" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M 128 52 L 128 96 M 128 160 L 128 204 M 66 128 L 96 128 M 160 128 L 190 128" fill="none" stroke="url(#latticeEdge)" stroke-width="4" stroke-opacity="0.75" stroke-linecap="round" />
+  <path d="M 128 52 L 178 88 L 190 128 M 128 52 L 78 88 L 66 128 M 66 128 L 78 168 L 128 204 M 190 128 L 178 168 L 128 204" fill="none" stroke="url(#latticeEdge)" stroke-width="2.5" stroke-opacity="0.55" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Inner Core Connector Rays (Rust Warmth) -->
+  <g stroke="#FB923C" stroke-width="2.5" stroke-opacity="0.65" stroke-linecap="round">
+    <line x1="78" y1="88" x2="108" y2="112" />
+    <line x1="178" y1="88" x2="148" y2="112" />
+    <line x1="78" y1="168" x2="108" y2="144" />
+    <line x1="178" y1="168" x2="148" y2="144" />
+  </g>
+
+  <!-- Central Faceted Goldilocks Core Diamond (Forged Rust-Copper) -->
+  <g>
+    <polygon points="128,90 166,128 128,166 90,128" fill="url(#rustCore)" stroke="#FED7AA" stroke-width="2.5" stroke-linejoin="round" />
+    <!-- Facet Highlights -->
+    <polygon points="128,90 166,128 128,128" fill="#FFEDD5" fill-opacity="0.28" />
+    <polygon points="128,90 90,128 128,128" fill="#FFFFFF" fill-opacity="0.14" />
+    <polygon points="128,166 166,128 128,128" fill="#7C2D12" fill-opacity="0.32" />
+    <!-- Precision Center Jewel -->
+    <polygon points="128,113 143,128 128,143 113,128" fill="#FFF7ED" fill-opacity="0.92" />
+  </g>
+
+  <!-- Lattice Vertices (Top Supremum, Bottom Infimum, Cardinal & Intermediate Nodes) -->
+  <circle cx="128" cy="52" r="10.5" fill="url(#nodeCyan)" stroke="#0B1120" stroke-width="3" />
+  <circle cx="128" cy="204" r="10.5" fill="url(#nodeIndigo)" stroke="#0B1120" stroke-width="3" />
+  <circle cx="66" cy="128" r="9.5" fill="url(#nodeCyan)" stroke="#0B1120" stroke-width="3" />
+  <circle cx="190" cy="128" r="9.5" fill="url(#nodeIndigo)" stroke="#0B1120" stroke-width="3" />
+
+  <circle cx="78" cy="88" r="6" fill="#38BDF8" stroke="#0B1120" stroke-width="2" />
+  <circle cx="178" cy="88" r="6" fill="#38BDF8" stroke="#0B1120" stroke-width="2" />
+  <circle cx="78" cy="168" r="6" fill="#818CF8" stroke="#0B1120" stroke-width="2" />
+  <circle cx="178" cy="168" r="6" fill="#818CF8" stroke="#0B1120" stroke-width="2" />
+</svg>
