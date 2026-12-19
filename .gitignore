@@ -18,3 +18,16 @@ Thumbs.db
 .env.*
 !.env.example
 *.log
+
+# Python benchmark & training environments
+.venv/
+**/.venv/
+__pycache__/
+**/__pycache__/
+*.pyc
+benchmarks/plan1/results/*.json
+benchmarks/plan1/data/catalog_500.json
+model/checkpoints/
+model/notebooks/*.zip
+
+

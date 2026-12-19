@@ -1,0 +1,22 @@
+[project]
+name = "next-tool-protocol-plan1"
+version = "0.1.0"
+description = "Plan 1 CPU baseline benchmark: ToolLattice math vs tiny off-the-shelf static/encoder/cross-encoder/zero-shot models"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=1.26",
+    "model2vec>=0.6.0",
+    "sentence-transformers>=3.3.0",
+    "transformers>=4.48.0",
+    "torch>=2.5.0",
+    "gliclass>=0.1.10",
+    "psutil>=6.0.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

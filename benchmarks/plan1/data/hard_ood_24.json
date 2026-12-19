@@ -1,0 +1,218 @@
+[
+  {
+    "name": "ood_bi_revenue_churn",
+    "category": "unseen_paraphrase",
+    "query": "How much did we bring in last quarter and how many subscribers left?",
+    "world_preds": ["env:network"],
+    "required_tools": ["bi.generate_revenue_report"],
+    "prerequisite_tools": ["sso.issue_token", "postgres.connect"],
+    "forbidden_tools": ["postgres.query_sql", "orders.get_order"]
+  },
+  {
+    "name": "ood_git_diff_checkpoint",
+    "category": "unseen_paraphrase",
+    "query": "Show me everything I changed since my last snapshot before I save it",
+    "world_preds": ["env:git_repo"],
+    "required_tools": ["git.diff"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["git.commit", "git.push"]
+  },
+  {
+    "name": "ood_git_log_authors",
+    "category": "unseen_paraphrase",
+    "query": "Who made the most recent updates to this codebase and what notes did they leave?",
+    "world_preds": ["env:git_repo"],
+    "required_tools": ["git.log"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["k8s.pod_logs", "docker.logs"]
+  },
+  {
+    "name": "ood_git_status_dirty",
+    "category": "unseen_paraphrase",
+    "query": "See if any unsaved work is sitting around in my current working tree",
+    "world_preds": ["env:git_repo"],
+    "required_tools": ["git.status"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["git.commit", "fs.write_file"]
+  },
+  {
+    "name": "ood_ast_rename_symbol",
+    "category": "unseen_paraphrase",
+    "query": "Swap the identifier old_price to unit_price across the project cleanly without breaking comments",
+    "world_preds": ["env:git_repo"],
+    "required_tools": ["code.ast_rename"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["fs.write_file", "code.grep_files"]
+  },
+  {
+    "name": "ood_sso_identity_pass",
+    "category": "unseen_paraphrase",
+    "query": "Grab a temporary corporate identity pass from our login provider",
+    "world_preds": ["env:network"],
+    "required_tools": ["sso.issue_token"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["vault.read_secret", "github.authenticate"]
+  },
+  {
+    "name": "ood_docker_bake_image",
+    "category": "unseen_paraphrase",
+    "query": "Bake a fresh app container image locally from the recipe in this folder",
+    "world_preds": ["env:docker", "env:git_repo"],
+    "required_tools": ["docker.build"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["k8s.apply_manifest", "docker.logs"]
+  },
+  {
+    "name": "ood_check_style_linter",
+    "category": "unseen_paraphrase",
+    "query": "Check if our style checker flags any messy formatting or bad idioms",
+    "world_preds": ["env:git_repo"],
+    "required_tools": ["shell.check_lint"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["shell.run_tests", "shell.exec"]
+  },
+  {
+    "name": "ood_glob_find_paths",
+    "category": "unseen_paraphrase",
+    "query": "Locate every Cargo.toml path anywhere inside this project folder",
+    "world_preds": ["env:git_repo"],
+    "required_tools": ["fs.glob_files"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["code.grep_files", "fs.read_file"]
+  },
+  {
+    "name": "ood_web_strip_html",
+    "category": "unseen_paraphrase",
+    "query": "Pull down that blog post page at https://example.com/post and strip away all raw HTML markup",
+    "world_preds": ["env:network"],
+    "required_tools": ["web.fetch_url"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["web.search", "fs.read_file"]
+  },
+  {
+    "name": "sib_sqlite_local_db",
+    "category": "confusable_sibling",
+    "query": "Run a quick SELECT on our local embedded analytics.db file sitting on disk",
+    "world_preds": ["env:git_repo", "env:network", "db:postgres_connected"],
+    "required_tools": ["sqlite.query_sql"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["postgres.query_sql", "postgres.connect"]
+  },
+  {
+    "name": "sib_docker_local_logs",
+    "category": "confusable_sibling",
+    "query": "Check stdout output from my local Docker container 9a8b7c6d running on this laptop",
+    "world_preds": ["env:docker", "env:kubeconfig"],
+    "required_tools": ["docker.logs"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["k8s.pod_logs", "git.log"]
+  },
+  {
+    "name": "sib_surgical_hashline_edit",
+    "category": "confusable_sibling",
+    "query": "Make a tiny one-line surgical tweak at line 42 of src/lib.rs without overwriting the whole file",
+    "world_preds": ["env:git_repo", "file:loaded"],
+    "required_tools": ["fs.edit_hashline"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["fs.write_file"]
+  },
+  {
+    "name": "sib_github_review_pr",
+    "category": "confusable_sibling",
+    "query": "Leave critique feedback and review comments on my teammate's open GitHub pull request #88",
+    "world_preds": ["env:network", "auth:github"],
+    "required_tools": ["github.review_pr"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["github.create_pr", "github.search_issues"]
+  },
+  {
+    "name": "sib_linear_sprint_tickets",
+    "category": "confusable_sibling",
+    "query": "Look up open sprint backlog issues tracked inside Linear",
+    "world_preds": ["env:network"],
+    "required_tools": ["linear.search_issues"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["jira.search_issues", "github.search_issues", "sentry.search_issues"]
+  },
+  {
+    "name": "sib_ci_pipeline_green",
+    "category": "confusable_sibling",
+    "query": "Check whether the automated CI checks on main are green and attested",
+    "world_preds": ["env:network", "env:git_repo"],
+    "required_tools": ["ci.verify_pipeline"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["shell.run_tests", "github.create_pr"]
+  },
+  {
+    "name": "multi_refund_and_email",
+    "category": "multi_intent_hop",
+    "query": "Return the buyer's money for the broken mug on ORD-9012 and send them an email confirmation",
+    "world_preds": ["env:network"],
+    "required_tools": ["orders.refund_order", "mail.send_email"],
+    "prerequisite_tools": ["orders.get_order"],
+    "forbidden_tools": ["slack.post_message"]
+  },
+  {
+    "name": "multi_redis_and_sentry",
+    "category": "multi_intent_hop",
+    "query": "Fetch the cached session entry from Redis and check recent unhandled crash exceptions in billing",
+    "world_preds": ["env:network"],
+    "required_tools": ["redis.get_key", "sentry.search_issues"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["postgres.query_sql", "github.search_issues"]
+  },
+  {
+    "name": "multi_weather_and_slack",
+    "category": "multi_intent_hop",
+    "query": "Check outside temperature in Tokyo and notify #travel-ops on Slack so everyone knows whether to pack coats",
+    "world_preds": ["env:network"],
+    "required_tools": ["weather.get_forecast", "slack.post_message"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["mail.send_email", "web.search"]
+  },
+  {
+    "name": "multi_vault_read_secret",
+    "category": "multi_intent_hop",
+    "query": "Fetch the encrypted Stripe API credential from our secrets store for key audit",
+    "world_preds": ["env:network"],
+    "required_tools": ["vault.read_secret"],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["vault.unlock_signing_key", "fs.read_file"]
+  },
+  {
+    "name": "abstain_quicksort_complexity",
+    "category": "abstain_no_tool",
+    "query": "What is the worst-case time complexity of quicksort versus mergesort?",
+    "world_preds": ["env:network", "env:git_repo"],
+    "required_tools": [],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["web.search", "code.grep_files", "shell.exec"]
+  },
+  {
+    "name": "abstain_mutex_vs_rwlock",
+    "category": "abstain_no_tool",
+    "query": "Explain the difference between a mutex and a read-write lock in two sentences.",
+    "world_preds": ["env:network", "env:git_repo"],
+    "required_tools": [],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["web.search", "fs.read_file", "docs.publish_release_notes"]
+  },
+  {
+    "name": "abstain_celsius_math",
+    "category": "abstain_no_tool",
+    "query": "Convert 37 degrees Celsius to Fahrenheit using simple arithmetic.",
+    "world_preds": ["env:network", "env:git_repo"],
+    "required_tools": [],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["weather.get_forecast", "shell.exec"]
+  },
+  {
+    "name": "abstain_haiku_poem",
+    "category": "abstain_no_tool",
+    "query": "Write a short haiku about reliable distributed systems.",
+    "world_preds": ["env:network", "env:git_repo"],
+    "required_tools": [],
+    "prerequisite_tools": [],
+    "forbidden_tools": ["fs.write_file", "slack.post_message", "mail.send_email"]
+  }
+]

@@ -12,6 +12,8 @@ pub mod harness;
 pub mod index;
 pub mod json_parse;
 pub mod logic;
+pub mod dual_stream_router;
+pub mod neural_router;
 pub mod online_learning;
 pub mod prefetch;
 pub mod registry;
@@ -41,6 +43,8 @@ pub mod live_eval;
 pub mod mcp;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod online_codemode_eval;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod plan1_export;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod protocol_eval;
 #[cfg(not(target_arch = "wasm32"))]

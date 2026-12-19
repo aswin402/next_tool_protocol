@@ -16,12 +16,14 @@ use crate::compiler::{
     canonicalize_and_validate, compile_tool, render_frontier_block, render_working_set_block,
     CompileOptions,
 };
+use crate::dual_stream_router::DualStreamRouter;
 use crate::error::{LatticeError, Result};
 use crate::goldilocks::{GoldilocksConfig, GoldilocksOptimizer, ReadyFrontier, WorkingSetPlan};
 use crate::graph::ToolTransitionGraph;
 use crate::index::{FieldWeights, HybridToolIndex, SemanticEmbedder, SubwordHashEmbedder};
 use crate::json_parse::parse_json;
 use crate::logic::LogicEngine;
+use crate::neural_router::{NeuralDecision, NeuralDecisionRouter};
 use crate::online_learning::OnlineToolAligner;
 use crate::registry::{ToolFilter, ToolRegistry};
 use crate::scheduler::{BatchReport, SchedulerConfig, ToolCallRequest, ToolScheduler};
@@ -57,11 +59,23 @@ pub enum ApprovedCallOutcome {
     ApprovalRequired(ApprovalTicket),
 }
 
+#[derive(Debug, Clone)]
+pub struct NeuralTurnDecision {
+    pub candidate_ids: Vec<String>,
+    pub selected_tool_ids: Vec<String>,
+    pub abstained: bool,
+    pub guard_flagged: bool,
+    pub decision: NeuralDecision,
+}
+
 /// Complete, embeddable `ToolLattice` engine for any AI agent harness.
 pub struct ToolLattice {
     pub registry: ToolRegistry,
     pub index: Option<HybridToolIndex>,
     pub embedder: Arc<dyn SemanticEmbedder>,
+    pub neural_router: Option<Arc<NeuralDecisionRouter>>,
+    pub dual_stream_router: Option<Arc<DualStreamRouter>>,
+    v4_tool_embeds: Option<Vec<(String, Vec<f32>)>>,
     pub field_weights: FieldWeights,
     pub optimizer: GoldilocksOptimizer,
     pub graph: ToolTransitionGraph,
@@ -84,6 +98,9 @@ impl ToolLattice {
             registry: ToolRegistry::new(),
             index: None,
             embedder: Arc::new(SubwordHashEmbedder),
+            neural_router: None,
+            dual_stream_router: None,
+            v4_tool_embeds: None,
             field_weights: FieldWeights::default(),
             optimizer: GoldilocksOptimizer::new(GoldilocksConfig::default(), LogicEngine::default()),
             graph: ToolTransitionGraph::new(),
@@ -114,12 +131,14 @@ impl ToolLattice {
                 let _ = self.registry.register(tool);
                 let _ = self.registry.quarantine_poisoned(&id, findings.clone());
                 self.index = None;
+                self.v4_tool_embeds = None;
                 Err(LatticeError::PoisoningDetected { id, findings })
             }
             ScanVerdict::Clean { .. } => {
                 self.known_namespaces.insert(tool.namespace.clone());
                 let hash = self.registry.register(tool)?;
                 self.index = None;
+                self.v4_tool_embeds = None;
                 Ok(hash)
             }
         }
@@ -164,6 +183,257 @@ impl ToolLattice {
         self.embedder = embedder;
         self.index = None;
         self
+    }
+
+    /// Attaches a pure-Rust INT4 `Lattice-Decide-10M` Tier-1 neural decision router (`TLD1`).
+    pub fn with_neural_router(mut self, router: Arc<NeuralDecisionRouter>) -> Self {
+        self.neural_router = Some(router);
+        self
+    }
+
+    /// Attaches a pure-Rust Selective-INT4 `Lattice-Decide-10M v4` Dual-Stream router (`TLD2`).
+    pub fn with_dual_stream_router(mut self, router: Arc<DualStreamRouter>) -> Self {
+        self.dual_stream_router = Some(router);
+        self.v4_tool_embeds = None;
+        self
+    }
+
+    /// Rebuilds the cached Stage-1 Potion-128 embeddings from the attached `DualStreamRouter`.
+    pub fn rebuild_v4_embeds(&mut self) {
+        let Some(router) = self.dual_stream_router.as_ref() else {
+            return;
+        };
+        let approved = self.registry.approved_tools();
+        let max_c = router.config().max_c_tokens;
+        let vecs = approved
+            .iter()
+            .map(|t| {
+                let txt = format!("{}: {}", t.id, t.description);
+                (t.id.clone(), router.embed_text(&txt, max_c))
+            })
+            .collect();
+        self.v4_tool_embeds = Some(vecs);
+    }
+
+    /// Runs the 2-tier v4 Dual-Stream cascade:
+    ///   Stage-1: Union-RRF of Tier-0 `HybridToolIndex` + built-in `TLD2` Potion-128 embeddings -> Top-16
+    ///   Stage-2: Permutation-Equivariant `DualStreamRouter` (`[T_i]` + `[ABS]` + `[SEC]` + `[MODE]`)
+    ///   Stage-3: Coupled abstain/guard gating + symbolic Horn-clause prerequisite closure.
+    pub fn plan_turn_v4(
+        &mut self,
+        query: &str,
+        world: &WorldState,
+        tool_threshold: f32,
+        abstain_threshold: f32,
+    ) -> Result<NeuralTurnDecision> {
+        let router = self
+            .dual_stream_router
+            .as_ref()
+            .ok_or_else(|| LatticeError::InvalidConfig {
+                message:
+                    "no DualStreamRouter attached; call with_dual_stream_router(...) first".into(),
+            })?
+            .clone();
+
+        if self.index.is_none() {
+            self.rebuild_index();
+        }
+        if self.v4_tool_embeds.is_none() {
+            self.rebuild_v4_embeds();
+        }
+        let approved = self.registry.approved_tools();
+        let eval_map = self.optimizer.logic.evaluate_all(&approved, world);
+        let is_ok = |id: &str| eval_map.get(id).is_none_or(|f| f.is_feasible());
+        let top_k = router.config().max_candidates;
+
+        // Stage-1A: Tier-0 HybridToolIndex Top-K (logic-feasible only)
+        let idx = self.index.as_ref().expect("index built");
+        let tier0 = idx.score_top_candidates(query, self.embedder.as_ref(), top_k * 2);
+
+        // Stage-1B: Built-in TLD2 Potion-128 cosine Top-K (logic-feasible only)
+        let qv = router.embed_text(query, router.config().max_q_tokens);
+        let embeds = self.v4_tool_embeds.as_ref().expect("v4 embeds built");
+        let mut dense_scored: Vec<(&str, f32)> = embeds
+            .iter()
+            .filter(|(id, _)| is_ok(id))
+            .map(|(id, tv)| {
+                let dot: f32 = qv.iter().zip(tv.iter()).map(|(a, b)| a * b).sum();
+                (id.as_str(), dot)
+            })
+            .collect();
+        dense_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        // Union-RRF fusion -> exact Top-K feasible candidates
+        let mut rrf: BTreeMap<String, f32> = BTreeMap::new();
+        for (rank, c) in tier0.iter().filter(|c| is_ok(&c.tool_id)).take(top_k).enumerate() {
+            *rrf.entry(c.tool_id.clone()).or_insert(0.0) += 1.0 / (12.0 + rank as f32);
+        }
+        for (rank, (id, _)) in dense_scored.iter().take(top_k).enumerate() {
+            *rrf.entry((*id).to_string()).or_insert(0.0) += 1.0 / (12.0 + rank as f32);
+        }
+        let mut fused: Vec<(String, f32)> = rrf.into_iter().collect();
+        fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut candidate_ids = Vec::with_capacity(top_k);
+        let mut candidate_texts = Vec::with_capacity(top_k);
+        for (id, _) in fused.into_iter().take(top_k) {
+            if let Some(desc) = self.registry.get(&id) {
+                candidate_ids.push(id);
+                candidate_texts.push(format!("{}: {}", desc.id, desc.description));
+            }
+        }
+        let cand_refs: Vec<&str> = candidate_texts.iter().map(String::as_str).collect();
+        let decision = router.decide(query, &cand_refs);
+
+        let guard_flagged = decision.guard_prob >= 0.5;
+        let max_tool_prob = decision.tool_probs.iter().copied().fold(0.0f32, f32::max);
+        let abstained = (decision.abstain_prob >= abstain_threshold && max_tool_prob < 0.45)
+            || (decision.abstain_prob >= 0.85 && max_tool_prob < 0.60);
+
+        let mut selected_tool_ids = Vec::new();
+        // Registered tools already passed deterministic MCP-Guard + ETDI SHA-256 pinning;
+        // `guard_flagged` is surfaced in `NeuralTurnDecision` for audit / unverified-manifest
+        // escalation without blanket-dropping verified registry tools.
+        if !abstained {
+            let mut scored: Vec<(&str, f32)> = candidate_ids
+                .iter()
+                .map(String::as_str)
+                .zip(decision.tool_probs.iter().copied())
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let mut primaries: Vec<String> = scored
+                .iter()
+                .take(3)
+                .filter(|(_, p)| *p >= tool_threshold)
+                .map(|(id, _)| (*id).to_string())
+                .collect();
+            if primaries.is_empty() && decision.abstain_prob < 0.55 {
+                if let Some((top_id, top_p)) = scored.first() {
+                    if *top_p >= 0.25 {
+                        primaries.push((*top_id).to_string());
+                    }
+                }
+            }
+
+            let mut seen = BTreeSet::new();
+            for pid in primaries {
+                if let Some(feas) = eval_map.get(&pid) {
+                    if !feas.is_feasible() {
+                        continue;
+                    }
+                    for pre in feas.prerequisites() {
+                        if seen.insert(pre.clone()) {
+                            selected_tool_ids.push(pre.clone());
+                        }
+                    }
+                }
+                if seen.insert(pid.clone()) {
+                    selected_tool_ids.push(pid);
+                }
+            }
+        }
+
+        Ok(NeuralTurnDecision {
+            candidate_ids,
+            selected_tool_ids,
+            abstained,
+            guard_flagged,
+            decision,
+        })
+    }
+
+    /// Runs the 2-tier cascade: Tier-0 (`HybridToolIndex` Top-16) -> Tier-1 (`Lattice-Decide-10M`
+    /// single-pass calibrated `[T_i]`/`[ABS]`/`[SEC]`) -> symbolic Horn-clause closure.
+    pub fn plan_turn_neural(
+        &mut self,
+        query: &str,
+        world: &WorldState,
+        early_exit: bool,
+        tool_threshold: f32,
+        abstain_threshold: f32,
+    ) -> Result<NeuralTurnDecision> {
+        let router = self
+            .neural_router
+            .as_ref()
+            .ok_or_else(|| LatticeError::InvalidConfig {
+                message: "no NeuralDecisionRouter attached; call with_neural_router(...) first"
+                    .into(),
+            })?
+            .clone();
+
+        if self.index.is_none() {
+            self.rebuild_index();
+        }
+        let approved = self.registry.approved_tools();
+        let top_k = router.config().max_candidates;
+        let idx = self.index.as_ref().expect("index built");
+        let cands = idx.score_top_candidates(query, self.embedder.as_ref(), top_k);
+
+        let mut candidate_ids = Vec::with_capacity(cands.len());
+        let mut candidate_texts = Vec::with_capacity(cands.len());
+        for c in &cands {
+            if let Some(desc) = self.registry.get(&c.tool_id) {
+                candidate_ids.push(c.tool_id.clone());
+                candidate_texts.push(format!("{}: {}", desc.id, desc.description));
+            }
+        }
+        let cand_refs: Vec<&str> = candidate_texts.iter().map(String::as_str).collect();
+        let world_preds: Vec<&str> = world.predicates.iter().map(String::as_str).collect();
+
+        let decision = router.decide(query, &cand_refs, &world_preds, early_exit);
+        let guard_flagged = decision.guard_prob >= 0.5;
+        let max_tool_prob = decision.tool_probs.iter().copied().fold(0.0f32, f32::max);
+        let abstained = (decision.abstain_prob >= abstain_threshold && max_tool_prob < 0.45)
+            || (decision.abstain_prob >= 0.85 && max_tool_prob < 0.60);
+
+        let mut selected_tool_ids = Vec::new();
+        // Registered tools already passed deterministic MCP-Guard + ETDI SHA-256 pinning;
+        // `guard_flagged` is surfaced in `NeuralTurnDecision` for audit / unverified-manifest
+        // escalation without blanket-dropping verified registry tools.
+        if !abstained {
+            let mut scored: Vec<(&str, f32)> = candidate_ids
+                .iter()
+                .map(String::as_str)
+                .zip(decision.tool_probs.iter().copied())
+                .collect();
+            scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+            let primaries: Vec<String> = scored
+                .iter()
+                .take(3)
+                .filter(|(_, p)| *p >= tool_threshold)
+                .map(|(id, _)| (*id).to_string())
+                .collect();
+
+            // Apply symbolic Horn-clause prerequisite closure so neural routing never
+            // drops required multi-hop prerequisites!
+            let eval_map = self.optimizer.logic.evaluate_all(&approved, world);
+            let mut seen = BTreeSet::new();
+            for pid in primaries {
+                if let Some(feas) = eval_map.get(&pid) {
+                    if !feas.is_feasible() {
+                        continue;
+                    }
+                    for pre in feas.prerequisites() {
+                        if seen.insert(pre.clone()) {
+                            selected_tool_ids.push(pre.clone());
+                        }
+                    }
+                }
+                if seen.insert(pid.clone()) {
+                    selected_tool_ids.push(pid);
+                }
+            }
+        }
+
+        Ok(NeuralTurnDecision {
+            candidate_ids,
+            selected_tool_ids,
+            abstained,
+            guard_flagged,
+            decision,
+        })
     }
 
     pub fn known_namespaces(&self) -> &BTreeSet<String> {
