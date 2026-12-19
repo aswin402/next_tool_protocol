@@ -1,6 +1,6 @@
 [project]
 name = "lattice-decide"
-version = "0.1.0"
+version = "0.0.1"
 description = "Lattice-Decide-10M: Non-autoregressive System-1 Tool Decision & Security Model (LFM + Cactus Needle + Engram + Laya RLCD)"
 requires-python = ">=3.11,<3.13"
 dependencies = [

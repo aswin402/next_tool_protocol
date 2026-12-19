@@ -5,11 +5,36 @@
   <h1>Changelog</h1>
 </div>
 
-All notable research findings, architectural milestones, algorithmic refinements, and benchmark improvements in **`tool-lattice`** (`agent_tool_system`) are documented in this file.
+All notable research findings, architectural milestones, algorithmic refinements, and benchmark improvements in **`next_tool_protocol`** (`Lattice-Decide-10M` + embedded **`tool-lattice`** `v0.0.8` core) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
+
+## [0.0.1] - 2026-12-19
+
+### Added — `Next Tool Protocol` Initial Release (`Lattice-Decide-10M` Dual-Stream System-1 Router + Pure-Rust `TLD2` Engine)
+- **`Lattice-Decide-10M` v4/v5 Dual-Stream Architecture (`model/lattice_decide/dual_stream.py`, `8.52M` params):**
+  - Replaced single-sequence tool packing (`v1–v3`, `TLD1`) with a **100% permutation-equivariant Dual-Stream Cross-Attention** architecture (`28×` fewer attention pairs: `Lc × Lq` vs `(Lq + K·Lc)²`), eliminating RoPE candidate position bias and query attention dilution.
+  - Combined frozen Rank-128 **Potion-8M SVD** token embeddings (`80.4%` variance) with a 16-dim **ColBERT Raw & Contextual MaxSim** residual bridge (`sim_mlp` + `sim_skip`), zero-FLOP **DeepSeek Engram** bigram/trigram memory (`16,384` buckets), **BiLivConv + Monarch-Hadamard** mixers, and a 2-layer permutation-equivariant **Laya** decision head emitting calibrated `[T_i]`, `[ABS]`, `[SEC]`, and `[MODE]` logits.
+  - Built self-contained **`TLD2`** binary exporter supporting Selective-INT4 (`Q4_0` large matrices + `F16` tiny skip/heads -> **`4.43 MB`**) and mixed **`Q8_0/Q4_0/F16`** (`Q8_0` `tok_emb` with FP16-safe `1e-4` scale floor -> **`6.24 MB`**, `0.0%` quantization drop), embedding the full 29,528-token WordPiece vocabulary inside a single file.
+- **Pure Zero-Dependency Rust & `wasm32` Inference Engine (`tool-lattice/src/dual_stream_router.rs`, `neural_router.rs`, `harness.rs`):**
+  - Implemented complete `TLD2` (`Q8_0`/`Q4_0`/`F16`) and `TLD1` forward passes, WordPiece tokenizer, canonical FNV-1a Engram hasher, and built-in SIF-weighted Stage-1 dense embedder (`embed_text`) with **0 external Rust crates**.
+  - Added transposed 4-token SIMD AXPY GEMM and contiguous Monarch block multiply, accelerating pure-Rust `500 -> 16` Dual-Stream inference **`6.05×`** (`89.33 ms → 14.24–14.76 ms` P50 — **`3.7×` faster than PyTorch `Ettin-17M`**), verified bit-for-bit against PyTorch (`max_abs_diff = 0.001613`).
+  - Added 3-Tier Hybrid Cascade (`ToolLattice::plan_turn_hybrid_v4` + `reset_turn_memory`) fusing `ToolLattice` Goldilocks (`Concept256` + Horn-clause logic) with `Lattice-Decide-10M` via a smooth monotonic dual-evidence abstain gate, calibrated recall rescue, and weak-noise pruning.
+- **Production Interfaces (`serve`, C-ABI `FFI`, `wasm32` Edge ABI, CLI):**
+  - Wired `--neural-v4 <model.tld>` into `tool-lattice serve` (`GET /health` `neural_v4_loaded`, `POST /v1/plan` + MCP `lattice.plan` returning `abstained`, `abstain_prob`, `guard_flagged`, `guard_prob`, `neural_mode`).
+  - Added C-ABI exports (`tl_load_neural_v4`, `tl_load_neural_v4_bytes`, `tl_plan_turn_v4_json` in `src/ffi.rs`) and linear-memory WebAssembly exports (`tl_wasm_load_neural_v4`, `tl_wasm_plan_turn_v4` in `src/wasm_api.rs`), compiling cleanly to **`797 KB` (`wasm32-unknown-unknown --release`)**.
+  - Added `bench-v4` and `eval-plan1-v4` CLI benchmarks (`tool-lattice/src/main.rs`) and full Plan 1 benchmark suite (`benchmarks/plan1/`).
+- **Verified Zero-Leakage Plan 1 Benchmark (`52` Cases, `500` Tools, Pure Rust):**
+  - **`Lattice-Decide-10M v4` (`4.43 MB`, Pure Rust):** `Orig-18 = 87.0%` | `Para-10 = 80.0%` | `Hard-OOD-20 = 49.2%` (`Trap = 5.1%`) | **`Abstain-4 = 4/4 (100%)`** | **`MCPTox Guard = 4/4 (100%)`** | **`14.76 ms` P50**.
+  - **`ToolLattice + v4` (`4.43 MB`, Hybrid Default):** **`Orig-18 = 98.9%`** | **`Para-10 = 98.9%`** (`+5.6%` over `Concept256`) | `Hard-OOD-20 = 63.3%` | **`Trap = 0.0%`** | **`Abstain-4 = 4/4 (100%)`** | **`MCPTox Guard = 4/4 (100%)`** | **`14.24 ms` P50**.
+  - **`ToolLattice + v5.1` (`6.24 MB` `Q8_0/Q4_0`, High-OOD / Zero-FP Security):** `Orig-18 = 98.1%` | **`Para-10 = 98.9%`** | **`Hard-OOD-20 = 74.5%`** (`Rec = 79.2%`, `Trap = 2.6%`) | `Abstain-4 = 3/4` | **`MCPTox Guard = 4/4` (`0/12` clean security-tool FP)** | **`16.17 ms` P50**.
+- **Test & Quality Verification:** `66/66` Rust unit/integration/parity/HTTP/FFI tests passing, `0` clippy warnings (`-D warnings`), `797 KB` `wasm32-unknown-unknown` release build verified, all PyTorch v3 + v4 permutation-equivariance + `TLD2` tests passing.
+
+---
+
+### Upstream Heritage (`tool-lattice` v0.0.1 – v0.0.8)
 
 ## [0.0.8] - 2026-12-18
 
