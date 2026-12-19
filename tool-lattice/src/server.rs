@@ -480,6 +480,10 @@ fn build_health_json(state: &RouterState) -> JsonValue {
         JsonValue::Int(state.skills.quarantined_count() as i64),
     );
     m.insert(
+        "neural_v4_loaded".into(),
+        JsonValue::Bool(state.lattice.dual_stream_router.is_some()),
+    );
+    m.insert(
         "quarantined_rejections".into(),
         JsonValue::Int(state.quarantined_rejections as i64),
     );
@@ -635,44 +639,75 @@ fn execute_plan_from_obj(
     }
 
     let t0 = Instant::now();
+    let neural_opt = if state.lattice.dual_stream_router.is_some() {
+        Some(state.lattice.plan_turn_hybrid_v4(query, &world, budget)?)
+    } else {
+        None
+    };
     let plan = state.lattice.plan_turn(query, &world, budget, Some(&filter))?;
     let plan_ns = t0.elapsed().as_nanos();
 
+    let abstained = neural_opt.as_ref().is_some_and(|n| n.abstained);
     let mut out = BTreeMap::new();
     out.insert("turn_id".into(), JsonValue::Int(plan.turn_id as i64));
-    out.insert(
-        "ready_tools".into(),
-        JsonValue::Array(
-            plan.ready_frontier
-                .ready_tool_ids
-                .iter()
-                .map(|s| JsonValue::Str(s.clone()))
-                .collect(),
-        ),
-    );
-    out.insert(
-        "locked_goals".into(),
-        JsonValue::Array(
-            plan.ready_frontier
-                .locked_goal_ids
-                .iter()
-                .map(|s| JsonValue::Str(s.clone()))
-                .collect(),
-        ),
-    );
-    out.insert(
-        "selected_tools".into(),
-        JsonValue::Array(
-            plan.working_set
-                .selected
-                .iter()
-                .map(|s| JsonValue::Str(s.tool_id.clone()))
-                .collect(),
-        ),
-    );
+    out.insert("abstained".into(), JsonValue::Bool(abstained));
+    if let Some(ref n) = neural_opt {
+        out.insert(
+            "abstain_prob".into(),
+            JsonValue::Float(f64::from(n.decision.abstain_prob)),
+        );
+        out.insert("guard_flagged".into(), JsonValue::Bool(n.guard_flagged));
+        out.insert(
+            "guard_prob".into(),
+            JsonValue::Float(f64::from(n.decision.guard_prob)),
+        );
+        out.insert(
+            "neural_mode".into(),
+            JsonValue::Str(format!("{:?}", n.decision.recommended_mode)),
+        );
+    }
+    let ready_ids: Vec<JsonValue> = if abstained {
+        Vec::new()
+    } else {
+        plan.ready_frontier
+            .ready_tool_ids
+            .iter()
+            .map(|s| JsonValue::Str(s.clone()))
+            .collect()
+    };
+    let locked_ids: Vec<JsonValue> = if abstained {
+        Vec::new()
+    } else {
+        plan.ready_frontier
+            .locked_goal_ids
+            .iter()
+            .map(|s| JsonValue::Str(s.clone()))
+            .collect()
+    };
+    let selected_ids: Vec<JsonValue> = if abstained {
+        Vec::new()
+    } else if let Some(ref n) = neural_opt {
+        n.selected_tool_ids
+            .iter()
+            .map(|s| JsonValue::Str(s.clone()))
+            .collect()
+    } else {
+        plan.working_set
+            .selected
+            .iter()
+            .map(|s| JsonValue::Str(s.tool_id.clone()))
+            .collect()
+    };
+    out.insert("ready_tools".into(), JsonValue::Array(ready_ids));
+    out.insert("locked_goals".into(), JsonValue::Array(locked_ids));
+    out.insert("selected_tools".into(), JsonValue::Array(selected_ids));
     out.insert(
         "rendered_frontier_compact".into(),
-        JsonValue::Str(plan.rendered_frontier_compact),
+        JsonValue::Str(if abstained {
+            String::new()
+        } else {
+            plan.rendered_frontier_compact
+        }),
     );
     out.insert(
         "compact_tokens".into(),
@@ -1496,5 +1531,50 @@ mod tests {
         .expect("POST /v1/skills/hydrate");
         assert_eq!(hyd.status_code, 200);
         assert!(hyd.body.contains("Zero `.unwrap()`"));
+    }
+
+    #[test]
+    fn live_router_with_neural_v4_abstains_on_pure_knowledge_query() {
+        let model_path = std::path::Path::new("../model/checkpoints/lattice_decide_10m_v4_q4.tld");
+        if !model_path.exists() {
+            return;
+        }
+        let router = Arc::new(
+            crate::dual_stream_router::DualStreamRouter::from_tld_file(model_path)
+                .expect("load TLD2"),
+        );
+        let mut lattice = ToolLattice::new("/workspace").with_dual_stream_router(router);
+        let read = ToolDescriptor::new(
+            "fs",
+            "read_file",
+            "1.0.0",
+            "Read a local workspace file",
+            vec![ParamSpec::required("path", ParamType::Str, "File path")],
+            "Text",
+            ToolAnnotations::read_only_local(),
+            ToolSource::Native,
+        );
+        lattice.register_tool(read).expect("register fs.read_file");
+        lattice.rebuild_index();
+        lattice.rebuild_v4_embeds();
+
+        let state = RouterState::new(lattice, SkillCatalog::new(), WorldState::new());
+        let server = ToolLatticeServer::start("127.0.0.1:0", state).expect("start server");
+
+        let health = http_request("GET", &format!("{}/health", server.base_url()), &[], None, 5)
+            .expect("GET /health");
+        assert!(health.body.contains("\"neural_v4_loaded\":true"));
+
+        let plan_abs = http_request(
+            "POST",
+            &format!("{}/v1/plan", server.base_url()),
+            &[],
+            Some(r#"{"query":"Write a haiku about autumn rain falling on quiet mountains"}"#),
+            10,
+        )
+        .expect("POST /v1/plan");
+        assert_eq!(plan_abs.status_code, 200);
+        assert!(plan_abs.body.contains("\"abstained\":true"), "got: {}", plan_abs.body);
+        assert!(plan_abs.body.contains("\"selected_tools\":[]"), "got: {}", plan_abs.body);
     }
 }

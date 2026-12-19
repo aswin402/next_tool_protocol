@@ -136,9 +136,9 @@ def test_v4_dual_stream_permutation_equivariance_and_tld2() -> None:
     model.enable_selective_qat(4)
     with tempfile.TemporaryDirectory() as tmp:
         tld2_path = Path(tmp) / "test_v4.tld"
-        info = model.export_tld2_int4(tld2_path)
+        info = model.export_tld2_int4(tld2_path, tok_emb_q8=True)
         size_mb = info["total_bytes"] / (1024 * 1024)
-        assert size_mb <= 5.0, f"INT4 `TLD2` too large: {size_mb:.2f} MB"
+        assert size_mb <= 6.8, f"INT8/INT4 `TLD2` too large: {size_mb:.2f} MB"
         assert tld2_path.read_bytes()[:4] == b"TLD2"
 
 

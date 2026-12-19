@@ -13,7 +13,11 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::sync::Arc;
 
+use crate::dual_stream_router::DualStreamRouter;
 use crate::harness::ToolLattice;
 use crate::json_parse::parse_json;
 use crate::mcp::parse_mcp_tool_descriptor;
@@ -332,6 +336,148 @@ pub unsafe extern "C" fn tl_import_state_json(
     res.unwrap_or(-1)
 }
 
+/// Loads a `Lattice-Decide-10M v4/v5` (`TLD2`) dual-stream neural router from disk and
+/// attaches it to the `TlEngine` for hybrid `plan_turn_hybrid_v4` inference.
+///
+/// # Safety
+/// `engine` and `tld_path` must be valid pointers (`tld_path` NUL-terminated UTF-8).
+#[cfg(not(target_arch = "wasm32"))]
+#[no_mangle]
+pub unsafe extern "C" fn tl_load_neural_v4(
+    engine: *mut TlEngine,
+    tld_path: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() || tld_path.is_null() {
+            return json_err("null pointer passed to tl_load_neural_v4");
+        }
+        let Ok(path_str) = CStr::from_ptr(tld_path).to_str() else {
+            return json_err("invalid UTF-8 in tld_path");
+        };
+        match DualStreamRouter::from_tld_file(Path::new(path_str)) {
+            Ok(router) => {
+                let vocab_size = router.config().vocab_size;
+                let eng = &mut *engine;
+                eng.inner.dual_stream_router = Some(Arc::new(router));
+                eng.inner.rebuild_v4_embeds();
+                let mut m = BTreeMap::new();
+                m.insert("ok".into(), JsonValue::Bool(true));
+                m.insert("arch".into(), JsonValue::Str("dual_stream_v4".into()));
+                m.insert("vocab_size".into(), JsonValue::Int(vocab_size as i64));
+                JsonValue::Object(m).to_canonical_json()
+            }
+            Err(e) => json_err(&e.to_string()),
+        }
+    }));
+    to_c_string(res.unwrap_or_else(|_| json_err("internal panic in tl_load_neural_v4")))
+}
+
+/// Loads a `Lattice-Decide-10M v4/v5` (`TLD2`) router from an in-memory byte buffer
+/// (usable on both native targets and `wasm32`!).
+///
+/// # Safety
+/// `engine` must be valid and `bytes` must point to `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn tl_load_neural_v4_bytes(
+    engine: *mut TlEngine,
+    bytes: *const u8,
+    len: usize,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() || bytes.is_null() || len == 0 {
+            return json_err("null or empty buffer passed to tl_load_neural_v4_bytes");
+        }
+        let slice = std::slice::from_raw_parts(bytes, len);
+        match DualStreamRouter::from_tld_bytes(slice) {
+            Ok(router) => {
+                let vocab_size = router.config().vocab_size;
+                let eng = &mut *engine;
+                eng.inner.dual_stream_router = Some(Arc::new(router));
+                eng.inner.rebuild_v4_embeds();
+                let mut m = BTreeMap::new();
+                m.insert("ok".into(), JsonValue::Bool(true));
+                m.insert("arch".into(), JsonValue::Str("dual_stream_v4".into()));
+                m.insert("vocab_size".into(), JsonValue::Int(vocab_size as i64));
+                JsonValue::Object(m).to_canonical_json()
+            }
+            Err(e) => json_err(&e.to_string()),
+        }
+    }));
+    to_c_string(res.unwrap_or_else(|_| json_err("internal panic in tl_load_neural_v4_bytes")))
+}
+
+/// Runs the 3-tier hybrid `ToolLattice + Lattice-Decide-10M v4/v5` decision cascade via C ABI.
+/// Returns `{"ok":true,"selected":[...],"abstained":bool,"abstain_prob":f,"guard_flagged":bool,"guard_prob":f,"mode":"..."}`.
+///
+/// # Safety
+/// `engine`, `query`, `world_predicates_json`, and `budget_profile` must be valid NUL-terminated UTF-8 strings (or null for optional args).
+#[no_mangle]
+pub unsafe extern "C" fn tl_plan_turn_v4_json(
+    engine: *mut TlEngine,
+    query: *const c_char,
+    world_predicates_json: *const c_char,
+    budget_profile: *const c_char,
+) -> *mut c_char {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if engine.is_null() || query.is_null() {
+            return json_err("null pointer passed to tl_plan_turn_v4_json");
+        }
+        let Ok(query_str) = CStr::from_ptr(query).to_str() else {
+            return json_err("invalid UTF-8 in query");
+        };
+        let mut world = WorldState::new();
+        if !world_predicates_json.is_null() {
+            if let Ok(ws) = CStr::from_ptr(world_predicates_json).to_str() {
+                if let Ok(JsonValue::Array(items)) = parse_json(ws) {
+                    for it in items {
+                        if let Some(p) = it.as_str() {
+                            world.predicates.insert(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let budget_str = if budget_profile.is_null() {
+            "slm_4k"
+        } else {
+            CStr::from_ptr(budget_profile).to_str().unwrap_or("slm_4k")
+        };
+        let budget = match budget_str {
+            "slm_8k" => ContextBudget::slm_8k(),
+            "llm_128k" => ContextBudget::llm_128k(),
+            _ => ContextBudget::slm_4k(),
+        };
+        let eng = &mut *engine;
+        match eng.inner.plan_turn_hybrid_v4(query_str, &world, budget) {
+            Ok(dec) => {
+                let mut m = BTreeMap::new();
+                m.insert("ok".into(), JsonValue::Bool(true));
+                m.insert(
+                    "selected".into(),
+                    JsonValue::Array(dec.selected_tool_ids.into_iter().map(JsonValue::Str).collect()),
+                );
+                m.insert("abstained".into(), JsonValue::Bool(dec.abstained));
+                m.insert(
+                    "abstain_prob".into(),
+                    JsonValue::Float(f64::from(dec.decision.abstain_prob)),
+                );
+                m.insert("guard_flagged".into(), JsonValue::Bool(dec.guard_flagged));
+                m.insert(
+                    "guard_prob".into(),
+                    JsonValue::Float(f64::from(dec.decision.guard_prob)),
+                );
+                m.insert(
+                    "mode".into(),
+                    JsonValue::Str(format!("{:?}", dec.decision.recommended_mode)),
+                );
+                JsonValue::Object(m).to_canonical_json()
+            }
+            Err(e) => json_err(&e.to_string()),
+        }
+    }));
+    to_c_string(res.unwrap_or_else(|_| json_err("internal panic in tl_plan_turn_v4_json")))
+}
+
 fn json_err(msg: &str) -> String {
     let mut m = BTreeMap::new();
     m.insert("ok".into(), JsonValue::Bool(false));
@@ -399,6 +545,43 @@ mod tests {
                 assert!(plan_txt.contains("slack.post_message"), "got: {plan_txt}");
                 tl_string_free(plan_ptr);
             }
+
+            tl_engine_free(eng);
+        }
+    }
+
+    #[test]
+    fn ffi_c_abi_neural_v4_loads_and_abstains_cleanly() {
+        let model_path = Path::new("../model/checkpoints/lattice_decide_10m_v4_q4.tld");
+        if !model_path.exists() {
+            return;
+        }
+        unsafe {
+            let root = CString::new("/workspace").expect("cstr");
+            let eng = tl_engine_new(root.as_ptr());
+            assert!(!eng.is_null());
+
+            let slack = CString::new(
+                r#"{"name":"slack.post_message","description":"Post a message to a Slack channel","inputSchema":{"type":"object","properties":{"channel":{"type":"string"},"text":{"type":"string"}},"required":["channel","text"]}}"#,
+            )
+            .expect("cstr");
+            let r = tl_register_tool_json(eng, slack.as_ptr());
+            tl_string_free(r);
+
+            let mp = CString::new(model_path.to_str().unwrap_or("")).expect("cstr");
+            let lr = tl_load_neural_v4(eng, mp.as_ptr());
+            let lr_txt = CStr::from_ptr(lr).to_str().unwrap_or("").to_string();
+            tl_string_free(lr);
+            assert!(lr_txt.contains("\"ok\":true"), "load failed: {lr_txt}");
+
+            let q_abs = CString::new("What is the worst-case time complexity of quicksort versus mergesort?").expect("cstr");
+            let world = CString::new("[\"env:network\"]").expect("cstr");
+            let budget = CString::new("slm_4k").expect("cstr");
+            let pr = tl_plan_turn_v4_json(eng, q_abs.as_ptr(), world.as_ptr(), budget.as_ptr());
+            let pr_txt = CStr::from_ptr(pr).to_str().unwrap_or("").to_string();
+            tl_string_free(pr);
+            assert!(pr_txt.contains("\"ok\":true"), "plan failed: {pr_txt}");
+            assert!(pr_txt.contains("\"abstained\":true"), "expected abstain: {pr_txt}");
 
             tl_engine_free(eng);
         }

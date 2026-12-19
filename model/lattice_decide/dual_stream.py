@@ -392,6 +392,7 @@ class LatticeDecideV4(nn.Module):
         self,
         out_path: str | Path,
         vocab_tokens: Optional[list[str]] = None,
+        tok_emb_q8: bool = True,
     ) -> dict[str, int]:
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -402,9 +403,25 @@ class LatticeDecideV4(nn.Module):
             is_large_q4 = (t.ndim >= 2 and t.shape[-1] >= 64 and (t.numel() // t.shape[-1]) >= 64) or (
                 t.ndim == 3 and t.shape[-1] >= 16
             )
-            if is_large_q4:
+            if tok_emb_q8 and name == "tok_emb.weight":
                 flat = t.view(-1, t.shape[-1])
-                scale = flat.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6) / 7.0
+                scale = (flat.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-4)
+                q = torch.clamp(torch.round(flat / scale), -127, 127).to(torch.int8)
+                sb = scale.squeeze(-1).to(torch.float16).numpy().tobytes()
+                chunk = sb + q.numpy().tobytes()
+                tensors_meta.append(
+                    {
+                        "name": name,
+                        "dtype": "q8_0",
+                        "shape": shape,
+                        "offset": offset,
+                        "nbytes": len(chunk),
+                        "scales_nbytes": len(sb),
+                    }
+                )
+            elif is_large_q4:
+                flat = t.view(-1, t.shape[-1])
+                scale = (flat.abs().amax(dim=-1, keepdim=True) / 7.0).clamp(min=1e-4)
                 q = torch.clamp(torch.round(flat / scale), -7, 7).to(torch.int8) + 8
                 if q.shape[1] % 2 == 1:
                     q = F.pad(q, (0, 1), value=8)

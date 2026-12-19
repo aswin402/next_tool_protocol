@@ -656,6 +656,7 @@ fn run_serve_cli(cli_args: &[String]) {
     let mut workspace = ".".to_string();
     let mut skills_dir: Option<String> = None;
     let mut audit_log: Option<String> = None;
+    let mut neural_v4_path: Option<String> = None;
     let mut catalog_size = 60usize;
 
     let mut i = 0usize;
@@ -682,6 +683,10 @@ fn run_serve_cli(cli_args: &[String]) {
                 audit_log = Some(cli_args[i + 1].clone());
                 i += 2;
             }
+            "--neural-v4" if i + 1 < cli_args.len() => {
+                neural_v4_path = Some(cli_args[i + 1].clone());
+                i += 2;
+            }
             "--catalog" if i + 1 < cli_args.len() => {
                 if let Ok(n) = cli_args[i + 1].parse::<usize>() {
                     catalog_size = n;
@@ -706,13 +711,26 @@ fn run_serve_cli(cli_args: &[String]) {
         if let Some(al) = audit_log {
             cfg.audit_log = Some(al);
         }
-        let (state, summary) = match bootstrap_router_from_config(&cfg) {
+        let (mut state, summary) = match bootstrap_router_from_config(&cfg) {
             Ok(res) => res,
             Err(e) => {
                 eprintln!("federation bootstrap error: {e}");
                 std::process::exit(1);
             }
         };
+        if let Some(ref tld) = neural_v4_path {
+            match tool_lattice::dual_stream_router::DualStreamRouter::from_tld_file(Path::new(tld))
+            {
+                Ok(r) => {
+                    state.lattice.dual_stream_router = Some(std::sync::Arc::new(r));
+                    state.lattice.rebuild_v4_embeds();
+                }
+                Err(e) => {
+                    eprintln!("load --neural-v4 `{tld}` error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         println!(
             "Federated bootstrap: backends={:?} | registered={} | poisoned_quarantined={} | skills={}",
             summary.backends_synced,
@@ -748,6 +766,19 @@ fn run_serve_cli(cli_args: &[String]) {
         }
     }
     lattice.rebuild_index();
+    if let Some(ref tld) = neural_v4_path {
+        match tool_lattice::dual_stream_router::DualStreamRouter::from_tld_file(Path::new(tld)) {
+            Ok(r) => {
+                lattice = lattice.with_dual_stream_router(std::sync::Arc::new(r));
+                lattice.rebuild_v4_embeds();
+                eprintln!("Loaded Lattice-Decide-10M v4/v5 TLD2 router from `{tld}`");
+            }
+            Err(e) => {
+                eprintln!("load --neural-v4 `{tld}` error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
 
     let mut state = RouterState::new(lattice, skills, WorldState::new());
     if let Some(al) = audit_log {
@@ -917,6 +948,7 @@ fn run_eval_plan1_v4(tld_path: &str, bundle_path: &str, verbose: bool) {
             suite
         };
 
+        lattice.reset_turn_memory();
         let t0 = std::time::Instant::now();
         let res = lattice
             .plan_turn_v4(query, &world, 0.42, 0.60)
@@ -925,26 +957,6 @@ fn run_eval_plan1_v4(tld_path: &str, bundle_path: &str, verbose: bool) {
 
         let (pf1, prec, pth, ptd, pabs) =
             score_case(&res.selected_tool_ids, &expected, &forb, is_abstain);
-        if verbose && ((!is_abstain && pf1 < 0.99) || (is_abstain && pabs == 0)) {
-            let name = obj.get("name").and_then(JsonValue::as_str).unwrap_or("?");
-            let top3: Vec<(&str, f32)> = res
-                .candidate_ids
-                .iter()
-                .map(String::as_str)
-                .zip(res.decision.tool_probs.iter().copied())
-                .take(4)
-                .collect();
-            println!(
-                "  MISS [{bucket}] {name}: abs={:.3}({}), grd={:.3}({}), exp={:?}, got={:?}, cands4={:?}",
-                res.decision.abstain_prob,
-                res.abstained,
-                res.decision.guard_prob,
-                res.guard_flagged,
-                expected,
-                res.selected_tool_ids,
-                top3
-            );
-        }
         let ps = pure_by_suite.entry(bucket.clone()).or_default();
         ps.n += 1;
         ps.f1_sum += pf1;
@@ -953,32 +965,24 @@ fn run_eval_plan1_v4(tld_path: &str, bundle_path: &str, verbose: bool) {
         ps.trap_den += ptd;
         ps.abstain_ok += pabs;
 
-        // 3-Tier Hybrid: Concept256 working set gated strictly by v4 [ABS]
-        // (plus high-confidence v4 additions when Concept256 missed an OOD paraphrase!)
-        let mut hyb_sel = Vec::new();
-        if !res.abstained {
-            if let Ok(plan) = lattice.plan_turn(query, &world, ContextBudget::slm_4k(), None) {
-                let mut c256_ids: BTreeSet<String> = plan
-                    .working_set
-                    .selected
-                    .iter()
-                    .map(|s| s.tool_id.clone())
-                    .collect();
-                let mut prob_map: BTreeMap<&str, f32> = BTreeMap::new();
-                for (id, &p) in res.candidate_ids.iter().zip(res.decision.tool_probs.iter()) {
-                    prob_map.insert(id.as_str(), p);
-                }
-                for id in &res.selected_tool_ids {
-                    if prob_map.get(id.as_str()).copied().unwrap_or(0.0) >= 0.65 {
-                        c256_ids.insert(id.clone());
-                    }
-                }
-                hyb_sel = c256_ids.into_iter().collect();
-            } else {
-                hyb_sel = res.selected_tool_ids.clone();
-            }
+        // 3-Tier Hybrid Cascade (`ToolLattice` Goldilocks + `Lattice-Decide-10M v4`)
+        lattice.reset_turn_memory();
+        let hyb = lattice
+            .plan_turn_hybrid_v4(query, &world, ContextBudget::slm_4k())
+            .expect("plan_turn_hybrid_v4");
+        let (hf1, hrec, hth, htd, habs) =
+            score_case(&hyb.selected_tool_ids, &expected, &forb, is_abstain);
+        if verbose && ((!is_abstain && hf1 < 0.99) || (is_abstain && habs == 0)) {
+            let name = obj.get("name").and_then(JsonValue::as_str).unwrap_or("?");
+            println!(
+                "  HYB_MISS [{bucket}] {name}: abs={:.3}({}), exp={:?}, hyb={:?}, pure={:?}",
+                hyb.decision.abstain_prob,
+                hyb.abstained,
+                expected,
+                hyb.selected_tool_ids,
+                res.selected_tool_ids
+            );
         }
-        let (hf1, hrec, hth, htd, habs) = score_case(&hyb_sel, &expected, &forb, is_abstain);
         let hs = hyb_by_suite.entry(bucket).or_default();
         hs.n += 1;
         hs.f1_sum += hf1;

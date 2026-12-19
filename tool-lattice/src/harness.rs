@@ -18,7 +18,7 @@ use crate::compiler::{
 };
 use crate::dual_stream_router::DualStreamRouter;
 use crate::error::{LatticeError, Result};
-use crate::goldilocks::{GoldilocksConfig, GoldilocksOptimizer, ReadyFrontier, WorkingSetPlan};
+use crate::goldilocks::{GoldilocksConfig, GoldilocksOptimizer, ReadyFrontier, ToolRole, WorkingSetPlan};
 use crate::graph::ToolTransitionGraph;
 use crate::index::{FieldWeights, HybridToolIndex, SemanticEmbedder, SubwordHashEmbedder};
 use crate::json_parse::parse_json;
@@ -433,6 +433,113 @@ impl ToolLattice {
             abstained,
             guard_flagged,
             decision,
+        })
+    }
+
+    /// Clears per-turn hysteresis memory (`prev_working_set`, `prev_tool`) so independent
+    /// queries or benchmark evaluations do not bleed working-set carry-over across turns.
+    pub fn reset_turn_memory(&mut self) {
+        self.prev_working_set.clear();
+        self.prev_tool = None;
+    }
+
+    /// Runs the 3-Tier Hybrid Cascade (`ToolLattice` Goldilocks + `Lattice-Decide-10M v4`):
+    ///   - Tier 0 (`~1 ms`): Clause-aware submodular `GoldilocksOptimizer` (`Concept256` + BM25 + Horn logic)
+    ///   - Tier 1 (`~15 ms`): Permutation-equivariant `DualStreamRouter` (`TLD2` INT4)
+    ///   - Dual-Evidence Abstain Gate: abstains when `v4` flags abstain AND symbolic Tier-0 has no
+    ///     strong primary match (`max_primary_utility < 0.45`), eliminating both Tier-0 `0/4`
+    ///     false-positives on chat queries and neural false-abstains on unseen domain OOD terms.
+    ///   - Calibrated Recall Rescue + Noise Pruning: adds high-confidence neural picks (`>= 0.70`)
+    ///     with Horn closure and prunes weak symbolic distractors (`< 0.30`) rejected by `v4`.
+    pub fn plan_turn_hybrid_v4(
+        &mut self,
+        query: &str,
+        world: &WorldState,
+        budget: ContextBudget,
+    ) -> Result<NeuralTurnDecision> {
+        let neural = self.plan_turn_v4(query, world, 0.42, 0.60)?;
+        let sym_plan = self.plan_turn(query, world, budget, None)?;
+
+        let max_sym_util = sym_plan
+            .working_set
+            .selected
+            .iter()
+            .filter(|s| s.role == ToolRole::Primary)
+            .map(|s| s.base_utility)
+            .fold(0.0f64, f64::max);
+
+        // Smooth monotonic dual-evidence abstain gate:
+        // Borderline neural abstain (`ap=0.60`) yields to a moderate Tier-0 hit (`util >= 0.45`);
+        // extreme neural abstain (`ap=1.00`, e.g. "Write a haiku") requires strong multi-term
+        // symbolic match (`util >= 0.70`) to override, preventing single-verb false overrides.
+        let ap_excess = ((neural.decision.abstain_prob as f64) - 0.60).clamp(0.0, 0.40) / 0.40;
+        let sym_override_floor = 0.45 + 0.25 * ap_excess;
+        let abstained = neural.abstained && max_sym_util < sym_override_floor;
+        let mut selected_tool_ids = Vec::new();
+
+        if !abstained {
+            let mut prob_map: BTreeMap<&str, f32> = BTreeMap::new();
+            for (id, &p) in neural
+                .candidate_ids
+                .iter()
+                .zip(neural.decision.tool_probs.iter())
+            {
+                prob_map.insert(id.as_str(), p);
+            }
+            let max_neural_p = neural
+                .decision
+                .tool_probs
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+
+            // Track required prerequisites so noise pruning never removes an enabling dependency.
+            let mut needed_prereqs: BTreeSet<String> = BTreeSet::new();
+            for s in &sym_plan.working_set.selected {
+                if s.role == ToolRole::Prerequisite {
+                    needed_prereqs.insert(s.tool_id.clone());
+                }
+            }
+
+            let mut kept: BTreeSet<String> = BTreeSet::new();
+            for s in &sym_plan.working_set.selected {
+                let p = prob_map.get(s.tool_id.as_str()).copied().unwrap_or(0.0);
+                let is_weak_noise = s.role == ToolRole::Primary
+                    && !needed_prereqs.contains(&s.tool_id)
+                    && s.base_utility < 0.30
+                    && max_neural_p >= 0.50
+                    && p < 0.08
+                    && sym_plan.working_set.selected.len() > 1;
+                if !is_weak_noise {
+                    kept.insert(s.tool_id.clone());
+                }
+            }
+
+            // Recall rescue: merge high-confidence neural selections (`p >= 0.70`) with Horn closure.
+            let approved = self.registry.approved_tools();
+            let eval_map = self.optimizer.logic.evaluate_all(&approved, world);
+            for id in &neural.selected_tool_ids {
+                if prob_map.get(id.as_str()).copied().unwrap_or(0.0) >= 0.70 {
+                    if let Some(feas) = eval_map.get(id) {
+                        if !feas.is_feasible() {
+                            continue;
+                        }
+                        for pre in feas.prerequisites() {
+                            kept.insert(pre.clone());
+                        }
+                    }
+                    kept.insert(id.clone());
+                }
+            }
+            selected_tool_ids = kept.into_iter().collect();
+        }
+
+        Ok(NeuralTurnDecision {
+            candidate_ids: neural.candidate_ids,
+            selected_tool_ids,
+            abstained,
+            guard_flagged: neural.guard_flagged,
+            decision: neural.decision,
         })
     }
 

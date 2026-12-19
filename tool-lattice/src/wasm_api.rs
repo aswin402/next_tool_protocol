@@ -11,8 +11,10 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::audit::{AuditEventKind, AuditLog};
+use crate::dual_stream_router::DualStreamRouter;
 use crate::embedders::SemanticConceptEmbedder;
 use crate::error::LatticeError;
 use crate::harness::ToolLattice;
@@ -156,6 +158,99 @@ pub extern "C" fn tl_wasm_engine_free(handle: u32) {
     ENGINES.with(|cell| {
         cell.borrow_mut().map.remove(&handle);
     });
+}
+
+/// Loads a `Lattice-Decide-10M v4/v5` (`TLD2`) binary directly from WASM linear memory.
+///
+/// # Safety
+/// `ptr` and `len` must reference a valid `TLD2` byte slice allocated in WASM linear memory.
+#[no_mangle]
+pub unsafe extern "C" fn tl_wasm_load_neural_v4(handle: u32, ptr: *const u8, len: usize) -> u64 {
+    if ptr.is_null() || len == 0 {
+        return json_err("null or empty TLD2 buffer");
+    }
+    let bytes = std::slice::from_raw_parts(ptr, len);
+    let router = match DualStreamRouter::from_tld_bytes(bytes) {
+        Ok(r) => Arc::new(r),
+        Err(e) => return json_err(&e.to_string()),
+    };
+    let vocab_size = router.config().vocab_size;
+    ENGINES.with(|cell| {
+        let mut table = cell.borrow_mut();
+        let Some(eng) = table.map.get_mut(&handle) else {
+            return json_err("invalid WASM engine handle");
+        };
+        eng.lattice.dual_stream_router = Some(router);
+        eng.lattice.rebuild_v4_embeds();
+        let mut m = BTreeMap::new();
+        m.insert("ok".into(), JsonValue::Bool(true));
+        m.insert("arch".into(), JsonValue::Str("dual_stream_v4".into()));
+        m.insert("vocab_size".into(), JsonValue::Int(vocab_size as i64));
+        pack_utf8(JsonValue::Object(m).to_canonical_json())
+    })
+}
+
+/// Runs the 3-tier hybrid `ToolLattice + Lattice-Decide-10M v4/v5` decision cascade inside WASM.
+/// Input JSON: `{"query":"...","budget":"slm_4k"|"slm_8k"|"llm_128k","world_predicates":[...]}`.
+#[no_mangle]
+pub extern "C" fn tl_wasm_plan_turn_v4(handle: u32, ptr: *const u8, len: usize) -> u64 {
+    let raw = match read_utf8(ptr, len) {
+        Ok(s) => s,
+        Err(e) => return json_err(&e),
+    };
+    let parsed = match parse_json(&raw) {
+        Ok(v) => v,
+        Err(e) => return json_err(&e.to_string()),
+    };
+    let Some(obj) = parsed.as_object() else {
+        return json_err("expected JSON object");
+    };
+    let Some(query) = obj.get("query").and_then(JsonValue::as_str) else {
+        return json_err("missing 'query'");
+    };
+    let budget = match obj.get("budget").and_then(JsonValue::as_str).unwrap_or("slm_4k") {
+        "slm_8k" | "8k" => ContextBudget::slm_8k(),
+        "llm_128k" | "128k" => ContextBudget::llm_128k(),
+        _ => ContextBudget::slm_4k(),
+    };
+    ENGINES.with(|cell| {
+        let mut table = cell.borrow_mut();
+        let Some(eng) = table.map.get_mut(&handle) else {
+            return json_err("invalid WASM engine handle");
+        };
+        let mut world = eng.world.clone();
+        if let Some(JsonValue::Array(preds)) = obj.get("world_predicates") {
+            for p in preds.iter().filter_map(JsonValue::as_str) {
+                world.predicates.insert(p.to_string());
+            }
+        }
+        match eng.lattice.plan_turn_hybrid_v4(query, &world, budget) {
+            Ok(dec) => {
+                let mut m = BTreeMap::new();
+                m.insert("ok".into(), JsonValue::Bool(true));
+                m.insert(
+                    "selected".into(),
+                    JsonValue::Array(dec.selected_tool_ids.into_iter().map(JsonValue::Str).collect()),
+                );
+                m.insert("abstained".into(), JsonValue::Bool(dec.abstained));
+                m.insert(
+                    "abstain_prob".into(),
+                    JsonValue::Float(f64::from(dec.decision.abstain_prob)),
+                );
+                m.insert("guard_flagged".into(), JsonValue::Bool(dec.guard_flagged));
+                m.insert(
+                    "guard_prob".into(),
+                    JsonValue::Float(f64::from(dec.decision.guard_prob)),
+                );
+                m.insert(
+                    "mode".into(),
+                    JsonValue::Str(format!("{:?}", dec.decision.recommended_mode)),
+                );
+                pack_utf8(JsonValue::Object(m).to_canonical_json())
+            }
+            Err(e) => json_err(&e.to_string()),
+        }
+    })
 }
 
 /// Registers a tool JSON descriptor through `MCP-Guard` + `ETDI` SHA-256 pinning.

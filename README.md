@@ -23,34 +23,87 @@
     <img src="tool-lattice/assets/logo.png" alt="ToolLattice Logo" width="156" height="156">
   </a>
 
-  <h1 align="center">ToolLattice</h1>
+  <h1 align="center">Next Tool Protocol &amp; Lattice-Decide-10M</h1>
 
   <p align="center">
-    <strong>A pure-Rust, zero-dependency mathematical tool management engine &amp; research corpus for AI agent harnesses.</strong>
+    <strong>Zero-dependency pure-Rust &amp; WASM tool-decision engine pairing <code>ToolLattice</code>'s 6-layer mathematical harness with <code>Lattice-Decide-10M</code> — an 8.5M-parameter (4.43 MB) Dual-Stream neural router, abstention gate, and MCPTox prompt-injection guard running at <code>14.2 ms</code> P50 on CPU.</strong>
     <br />
-    Solving the <em>"too many tools vs. too few tools"</em> paradox mathematically so <strong>4K SLMs</strong> and <strong>128K+ LLMs</strong> achieve identical <strong>100% task survival parity</strong> at sub-millisecond latency.
-    <br />
-    <br />
-    <a href="tool-lattice/docs/ARCHITECTURE.md"><strong>Explore the docs &raquo;</strong></a>
+    Built on <a href="https://github.com/aswin402/tool-lattice">ToolLattice v0.0.8</a> so <strong>4K SLMs</strong> and <strong>128K+ LLMs</strong> get reliable, safe, minimal tool working sets out of 500–2,500+ tools with <strong>0 external Rust crates</strong> and a <strong>797 KB <code>wasm32</code></strong> footprint.
     <br />
     <br />
-    <a href="#benchmarks-v008">View Benchmarks</a>
+    <a href="#lattice-decide-10m-system-1-neural-router"><strong>Lattice-Decide-10M Benchmarks &raquo;</strong></a>
     &middot;
-    <a href="tool-lattice/README.md">Crate Guide</a>
+    <a href="#quickstart-pure-rust-serve-ffi-wasm">Quickstart (CLI / Serve / FFI / WASM)</a>
     &middot;
-    <a href="RESEARCH.md">Research Survey (10+ Agents &amp; 39 Papers)</a>
+    <a href="tool-lattice/docs/ARCHITECTURE.md">Architecture Docs</a>
     &middot;
-    <a href="CHANGELOG.md">Changelog (v0.0.8)</a>
+    <a href="RESEARCH.md">Research Survey</a>
     &middot;
-    <a href="https://github.com/aswin402/tool-lattice/issues/new?labels=bug">Report Bug</a>
-    &middot;
-    <a href="https://github.com/aswin402/tool-lattice/issues/new?labels=enhancement">Request Feature</a>
+    <a href="CHANGELOG.md">Changelog</a>
   </p>
 
   <a href="https://github.com/aswin402/tool-lattice">
     <img src="tool-lattice/assets/banner.svg" alt="ToolLattice Banner" width="100%">
   </a>
 </div>
+
+---
+
+## `Lattice-Decide-10M`: System-1 Neural Router, Abstain Gate &amp; MCPTox Guard
+
+`Lattice-Decide-10M` (`TLD2` format) is a non-autoregressive **8.52M-parameter** System-1 tool decision model compiled into a single self-contained **`4.43 MB`** (`Q4_0/F16`) or **`6.24 MB`** (`Q8_0/Q4_0/F16`) binary including its full 29,528-token WordPiece vocabulary:
+
+* **Dual-Stream Cross-Attention (`28x` fewer attention pairs):** Encodes the user query once (2 BiLivConv + Monarch-Hadamard layers) and scores all `K = 16` candidate tools independently via no-RoPE GQA cross-attention — **100% permutation-equivariant** across candidate ordering.
+* **Frozen Rank-128 Potion-8M SVD + 16-dim ColBERT MaxSim Bridge:** Preserves `80.4%` of universal English semantic geometry (`tok_emb` frozen) and feeds exact raw + contextual ColBERT MaxSim statistics directly into a 2-layer Laya decision head.
+* **Built-in Stage-1 Dense Embedder:** Reuses `tok_emb` inside the `.tld` file for SIF-weighted Stage-1 retrieval (`Union-RRF` with `ToolLattice` Tier-0) — zero external embedding model required.
+* **4 Calibrated Decision Heads:** Per-tool probability `[T_i]`, coupled non-tool abstention `[ABS]`, MCPTox prompt-injection guard `[SEC]`, and routing mode `[MODE]`, fused with `ToolLattice`'s Horn-clause prerequisite closure.
+* **Pure Zero-Dependency Rust (`797 KB` WASM):** Transposed 4-token SIMD AXPY kernels run `500 -> 16` end-to-end in **`14.24 ms` P50** on laptop CPU (`3.7x` faster than PyTorch `Ettin-17M`), with bit-verified PyTorch↔Rust parity (`max_abs_diff = 0.0016`).
+
+### Plan 1 Benchmark (`52` Cases, `500` Tools, Zero Leakage)
+
+Evaluated strictly zero-shot across `Orig-18`, `Para-10`, `Hard-OOD-20` (adversarial paraphrases, sibling disambiguation, multi-tool), `Abstain-4` (pure knowledge / creative writing), and `MCPTox` prompt-injection manifests:
+
+| Model / Engine | Model Size / Runtime | Orig-18 F1 | Para-10 F1 | Hard-OOD-20 F1 | OOD Trap | Abstain-4 | MCPTox Guard | Latency (P50) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `ToolLattice-Subword128` | `0 MB` / Pure Rust (0 crates) | `98.9%` | `74.2%` | `76.7%` | `0.0%` | `0/4 (0%)` | manifest-only | `0.99 ms` |
+| `ToolLattice-Concept256` | `0 MB` / Pure Rust (0 crates) | `98.1%` | `93.3%` | `76.2%` | `0.0%` | `0/4 (0%)` | manifest-only | `1.21 ms` |
+| `Ettin-Reranker-17M` | `~34 MB` / PyTorch CPU | `80.1%` | `70.5%` | `50.0%` | `25.6%` | `0/4 (0%)` | — | `52.87 ms` |
+| `MiniLM-L6-22M` | `~90 MB` / PyTorch CPU | `40.4%` | `35.0%` | `18.3%` | — | `0/4 (0%)` | — | `109.37 ms` |
+| `GLiClass-edge-v3.0` | `~140 MB` / PyTorch CPU | `18.2%` | `15.0%` | `11.7%` | — | `0/4 (0%)` | — | `63.45 ms` |
+| **`Lattice-Decide-10M v4` (Pure Rust)** | **`4.43 MB` / Pure Rust (0 crates)** | **`87.0%`** | **`80.0%`** | **`49.2%`** | **`5.1%`** | **`4/4 (100%)`** | **`4/4 (100%)`** | **`14.76 ms`** |
+| **`ToolLattice + v4` (Hybrid, Default)** | **`4.43 MB` / Pure Rust (0 crates)** | **`98.9%`** | **`98.9%`** | **`63.3%`** | **`0.0%`** | **`4/4 (100%)`** | **`4/4 (100%)`** | **`14.24 ms`** |
+| **`ToolLattice + v5.1` (`Q8_0/Q4_0` Hybrid)** | **`6.24 MB` / Pure Rust (0 crates)** | **`98.1%`** | **`98.9%`** | **`74.5%`** | **`2.6%`** | **`3/4 (75%)`** | **`4/4` (`0/12` sec FP)** | **`16.17 ms`** |
+
+### Quickstart (Pure Rust, `serve`, C-ABI FFI, `wasm32`)
+
+```bash
+# 1. Build optimized native binary (0 external crates!)
+RUSTFLAGS="-C target-cpu=native" cargo build --manifest-path tool-lattice/Cargo.toml --release
+
+# 2. Run the full 52-case Plan 1 + MCPTox benchmark 100% in pure Rust
+tool-lattice/target/release/tool-lattice eval-plan1-v4 \
+  model/checkpoints/lattice_decide_10m_v4_q4.tld \
+  benchmarks/plan1/data/plan1_bundle.json
+
+# 3. Benchmark raw 500->16 Dual-Stream inference latency
+tool-lattice/target/release/tool-lattice bench-v4 \
+  model/checkpoints/lattice_decide_10m_v4_q4.tld
+
+# 4. Run the standalone MCP + REST router daemon with Lattice-Decide-10M attached
+tool-lattice/target/release/tool-lattice serve \
+  --bind 127.0.0.1:8787 \
+  --catalog 500 \
+  --neural-v4 model/checkpoints/lattice_decide_10m_v4_q4.tld
+
+# 5. Build zero-dependency WebAssembly library (797 KB)
+cargo build --manifest-path tool-lattice/Cargo.toml --target wasm32-unknown-unknown --release --lib
+```
+
+* **C-ABI FFI (`tool-lattice/src/ffi.rs`):** `tl_load_neural_v4`, `tl_load_neural_v4_bytes`, `tl_plan_turn_v4_json`.
+* **WASM Edge ABI (`tool-lattice/src/wasm_api.rs`):** `tl_wasm_load_neural_v4`, `tl_wasm_plan_turn_v4`.
+* **Training & Export (`model/lattice_decide/`):** PyTorch architecture in `dual_stream.py`, unit tests in `model/tests/test_model.py`, parity tests in `tool-lattice/tests/neural_parity.rs`.
+
+---
 
 <!-- TABLE OF CONTENTS -->
 <details>

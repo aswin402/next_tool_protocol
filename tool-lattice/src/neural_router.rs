@@ -131,6 +131,76 @@ impl Q4Table {
     }
 }
 
+/// Symmetric per-row 8-bit quantized lookup table (`Q8_0`, `-127..=127`).
+/// Preserves frozen Potion-128 ColBERT MaxSim cosines to ~0.08% max error (~1 byte/param).
+#[derive(Debug, Clone)]
+pub(crate) struct Q8Table {
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    scales: Vec<f32>,
+    data: Vec<i8>,
+}
+
+impl Q8Table {
+    pub(crate) fn from_bytes(bytes: &[u8], rows: usize, cols: usize, scales_nbytes: usize) -> Result<Self> {
+        let expected_scales = rows * 2;
+        if scales_nbytes != expected_scales || bytes.len() < scales_nbytes + rows * cols {
+            return Err(LatticeError::InvalidConfig {
+                message: format!(
+                    "Q8Table size mismatch: rows={rows} cols={cols} bytes={}",
+                    bytes.len()
+                ),
+            });
+        }
+        let scales = decode_f16_slice(&bytes[..scales_nbytes]);
+        let data: Vec<i8> = bytes[scales_nbytes..scales_nbytes + rows * cols]
+            .iter()
+            .map(|&b| b as i8)
+            .collect();
+        Ok(Self {
+            rows,
+            cols,
+            scales,
+            data,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn decode_row_into(&self, row: usize, dst: &mut [f32]) {
+        let r = row.min(self.rows.saturating_sub(1));
+        let scale = self.scales[r];
+        let src = &self.data[r * self.cols..(r + 1) * self.cols];
+        for (o, &q) in dst.iter_mut().zip(src.iter()) {
+            *o = (q as f32) * scale;
+        }
+    }
+
+    pub(crate) fn dequantize_all(&self) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.rows * self.cols];
+        for r in 0..self.rows {
+            self.decode_row_into(r, &mut out[r * self.cols..(r + 1) * self.cols]);
+        }
+        out
+    }
+}
+
+/// Unified quantized lookup table supporting both `Q4_0` and `Q8_0` transparently.
+#[derive(Debug, Clone)]
+pub(crate) enum QuantTable {
+    Q4(Q4Table),
+    Q8(Q8Table),
+}
+
+impl QuantTable {
+    #[inline]
+    pub(crate) fn decode_row_into(&self, row: usize, dst: &mut [f32]) {
+        match self {
+            Self::Q4(t) => t.decode_row_into(row, dst),
+            Self::Q8(t) => t.decode_row_into(row, dst),
+        }
+    }
+}
+
 /// Pre-dequantized active matrix (`[out_features, in_features]`) for fast cache-hot CPU matmuls.
 /// When `rows >= 16`, weights are stored transposed (`[cols, rows]`) so matrix multiplication
 /// executes as contiguous SIMD AXPY (`out += x[c] * w_t[c]`) with zero horizontal reductions.
@@ -1032,6 +1102,38 @@ pub(crate) fn load_q4_table(
     Q4Table::from_bytes(slice, rows, cols, meta.scales_nbytes)
 }
 
+pub(crate) fn load_quant_table(
+    tensors: &HashMap<String, TensorMeta>,
+    payload: &[u8],
+    name: &str,
+) -> Result<QuantTable> {
+    let meta = tensors.get(name).ok_or_else(|| LatticeError::InvalidConfig {
+        message: format!("TLD missing tensor `{name}`"),
+    })?;
+    let rows = meta.shape[..meta.shape.len() - 1].iter().product::<usize>().max(1);
+    let cols = *meta.shape.last().unwrap_or(&1);
+    let slice = payload
+        .get(meta.offset..meta.offset + meta.nbytes)
+        .ok_or_else(|| LatticeError::InvalidConfig {
+            message: format!("TLD truncated tensor `{name}`"),
+        })?;
+    if meta.dtype == "q8_0" {
+        Ok(QuantTable::Q8(Q8Table::from_bytes(
+            slice,
+            rows,
+            cols,
+            meta.scales_nbytes,
+        )?))
+    } else {
+        Ok(QuantTable::Q4(Q4Table::from_bytes(
+            slice,
+            rows,
+            cols,
+            meta.scales_nbytes,
+        )?))
+    }
+}
+
 pub(crate) fn load_dense(
     tensors: &HashMap<String, TensorMeta>,
     payload: &[u8],
@@ -1049,6 +1151,8 @@ pub(crate) fn load_dense(
         })?;
     let data = if meta.dtype == "q4_0" {
         Q4Table::from_bytes(slice, rows, cols, meta.scales_nbytes)?.dequantize_all()
+    } else if meta.dtype == "q8_0" {
+        Q8Table::from_bytes(slice, rows, cols, meta.scales_nbytes)?.dequantize_all()
     } else {
         decode_f16_slice(slice)
     };
@@ -1068,6 +1172,10 @@ pub(crate) fn load_vec(tensors: &HashMap<String, TensorMeta>, payload: &[u8], na
         let rows = meta.shape[..meta.shape.len() - 1].iter().product::<usize>().max(1);
         let cols = *meta.shape.last().unwrap_or(&1);
         Ok(Q4Table::from_bytes(slice, rows, cols, meta.scales_nbytes)?.dequantize_all())
+    } else if meta.dtype == "q8_0" {
+        let rows = meta.shape[..meta.shape.len() - 1].iter().product::<usize>().max(1);
+        let cols = *meta.shape.last().unwrap_or(&1);
+        Ok(Q8Table::from_bytes(slice, rows, cols, meta.scales_nbytes)?.dequantize_all())
     } else {
         Ok(decode_f16_slice(slice))
     }

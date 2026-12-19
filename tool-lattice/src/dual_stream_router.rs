@@ -17,8 +17,8 @@ use crate::error::{LatticeError, Result};
 use crate::json_parse::parse_json;
 use crate::neural_router::{
     apply_depthwise_conv1d, apply_monarch_mixer, fnv1a_pair, fnv1a_triple, json_usize, load_dense,
-    load_q4_table, load_vec, sigmoid, silu, zc_rms_norm_seq, zc_rms_norm_vec, DenseMatrix,
-    MonarchWeights, NeuralDecision, Q4Table, RoutingMode, TensorMeta, WordPieceTokenizer,
+    load_quant_table, load_vec, sigmoid, silu, zc_rms_norm_seq, zc_rms_norm_vec, DenseMatrix,
+    MonarchWeights, NeuralDecision, QuantTable, RoutingMode, TensorMeta, WordPieceTokenizer,
     ENGRAM_BI_SEED, ENGRAM_TRI_SEED,
 };
 use crate::types::JsonValue;
@@ -89,10 +89,10 @@ struct SymDecisionLayerWeights {
 pub struct DualStreamRouter {
     cfg: DualStreamConfig,
     tokenizer: WordPieceTokenizer,
-    tok_emb: Q4Table,
+    tok_emb: QuantTable,
     tok_proj: DenseMatrix,
     emb_norm: Vec<f32>,
-    engram_table: Q4Table,
+    engram_table: QuantTable,
     engram_proj: DenseMatrix,
     engram_gate_w: DenseMatrix,
     engram_gate_b: Vec<f32>,
@@ -541,10 +541,10 @@ impl DualStreamRouter {
         Ok(Self {
             cfg,
             tokenizer,
-            tok_emb: load_q4_table(&tensors, payload, "tok_emb.weight")?,
+            tok_emb: load_quant_table(&tensors, payload, "tok_emb.weight")?,
             tok_proj: load_dense(&tensors, payload, "tok_proj.weight")?,
             emb_norm: load_vec(&tensors, payload, "emb_norm.weight")?,
-            engram_table: load_q4_table(&tensors, payload, "engram_table.weight")?,
+            engram_table: load_quant_table(&tensors, payload, "engram_table.weight")?,
             engram_proj: load_dense(&tensors, payload, "engram_proj.weight")?,
             engram_gate_w: load_dense(&tensors, payload, "engram_gate.weight")?,
             engram_gate_b: load_vec(&tensors, payload, "engram_gate.bias")?,
