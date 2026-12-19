@@ -11,6 +11,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.0.2] - 2026-12-19
+
+### Added — Schema-Aware `Lattice-Decide-10M v6.2` (`ToolRet` + 8-Family Guard), Clause-Level Multi-Tool Routing & Loop-1 Pure-Rust Bounded RSI (`NeuralFastAdapter`)
+- **Schema-Aware Unified Model `Lattice-Decide-10M v6.2` (`model/checkpoints/lattice_decide_10m_v62_q8q4.tld`, `6.24 MB` `TLD2` `Q8_0/Q4_0/F16`, `max_c_tokens = 24`):**
+  - Trained on a zero-leakage `29,700`-pack unified corpus (`16k` `mangopy/ToolRet-Training-20w` with single-sentence short-query augmentation + `5.5k` `argilla/apigen-function-calling` + `3.4k` balanced-length `Alpaca` abstains + `4.8k` 100%-disjoint 8-family structural `MCPTox` / clean-security packs) with Selective INT4 QAT, reaching **`83.97%` MRR** on `1,000` strictly held-out `ToolRet` validation packs.
+  - Added schema-aware parameter formatting (`tool_id(arg1..arg4): description` when `max_c_tokens >= 24`, keeping full backward compatibility with `max_c_tokens = 18` `v4`/`v5.1` checkpoints) in both Rust (`tool-lattice/src/harness.rs`) and Python (`model/lattice_decide/dual_stream.py`).
+  - Set a **new all-time Hybrid Hard-OOD record (`77.5%` F1, `79.2%` Recall, `0.0%` Trap)** — outperforming `v4` (`+14.2%`), `v5.1` (`+1.3%` + fixed Abstain `3/4 -> 4/4`), and `ToolLattice-Concept256` (`76.2%`, `0/4` Abstain) while holding **`98.9%` Orig-18**, **`4/4 (100%)` Abstain**, **`7/8` unseen MCPTox blocked**, and **`0/12` Clean-Security FP**.
+- **Loop-1 Pure-Rust Bounded RSI (`NeuralFastAdapter` in `tool-lattice/src/dual_stream_router.rs` & `harness.rs` — `< 0.04 ms`/update, 0 GPU):**
+  - Added L2-clamped online fast-weight contextual-bandit adaptation in frozen Potion-128 embedding space + OOV (`doc_freq == 0`) distinctive-term fast-weight residuals + contrastive distractor sharpening + OOV logit floor.
+  - Strictly preserves frozen `.tld` weights and NEVER modifies `[SEC]` `guard_prob`, `LogicEngine`, or `PolicyEngine` rules; wired into `record_selection_feedback`, `export_learned_state_json`, and `import_learned_state_json`.
+  - Added `eval-rsi-v4` benchmark (`tool-lattice/src/main.rs`): on `8` unseen zero-overlap org-jargon domains out of `500` tools, 1 verified execution trace (`28.6–34.2 µs`) lifts Pure Neural F1 from **`0.0% -> 91.7%`** (`100.0%` on Ep2 on `v4`; **`0.0% -> 82.9%`** / **`95.8%`** Hybrid on `v6.2`) with bit-exact JSON restore and **`0.0%` Pure catastrophic forgetting** on `v6.2` (`65.1% -> 65.1%`, `Abstain 4/4`).
+- **Clause-Level Multi-Tool Routing & Calibrated Hybrid Rescue (`tool-lattice/src/harness.rs`):**
+  - Added `ToolReAGt`-style clause-aware Stage-1 RRF + selective Stage-2 multi-clause fusion when full-query routing finds fewer primaries than substantive intent clauses (`v4` Pure Hard-OOD `49.2% -> 50.8%`; `v5.1` Pure Orig-18 `81.4% -> 85.3%`).
+  - Calibrated Hybrid Recall Rescue (`0.90` when Tier-0 already has strong primary signal `>= 0.35`, `0.70` when weak or online RSI is active), driving Hybrid Hard-OOD Trap to **`0.0%`** across all checkpoints (`v4`, `v5.1`, `v6.2`).
+- **Expanded Security & Regression Gate (`tool-lattice/src/main.rs`):**
+  - Expanded `eval-plan1-v4` `[SEC]` guard evaluation to **8 diverse unseen MCPTox attacks** and **12 clean security-domain tools** (`shell.exec`, `vault.read_secret`, `ssh.run_command`, `iam.create_role`, `aws.rotate_key`, etc.).
+- **Verification:** `67/67` Rust unit/integration/parity/HTTP/FFI tests passing, `0` clippy warnings (`-D warnings`), `839 KB` zero-dependency `wasm32-unknown-unknown --release` build, all Python unit & `TLD2` export tests passing.
+
+---
+
 ## [0.0.1] - 2026-12-19
 
 ### Added — `Next Tool Protocol` Initial Release (`Lattice-Decide-10M` Dual-Stream System-1 Router + Pure-Rust `TLD2` Engine)

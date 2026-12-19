@@ -393,6 +393,7 @@ class LatticeDecideV4(nn.Module):
         out_path: str | Path,
         vocab_tokens: Optional[list[str]] = None,
         tok_emb_q8: bool = True,
+        max_c_tokens: int = 18,
     ) -> dict[str, int]:
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -462,7 +463,7 @@ class LatticeDecideV4(nn.Module):
             "monarch_blocks": 16,
             "max_candidates": 16,
             "max_q_tokens": 36,
-            "max_c_tokens": 18,
+            "max_c_tokens": max_c_tokens,
             "tool_marker_id": 29528,
         }
         header_obj: dict[str, object] = {"config": cfg_d, "tensors": tensors_meta}

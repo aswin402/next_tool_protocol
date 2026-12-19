@@ -16,11 +16,14 @@ use crate::compiler::{
     canonicalize_and_validate, compile_tool, render_frontier_block, render_working_set_block,
     CompileOptions,
 };
-use crate::dual_stream_router::DualStreamRouter;
+use crate::dual_stream_router::{distinctive_fast_terms, DualStreamRouter, NeuralFastAdapter};
 use crate::error::{LatticeError, Result};
 use crate::goldilocks::{GoldilocksConfig, GoldilocksOptimizer, ReadyFrontier, ToolRole, WorkingSetPlan};
 use crate::graph::ToolTransitionGraph;
-use crate::index::{FieldWeights, HybridToolIndex, SemanticEmbedder, SubwordHashEmbedder};
+use crate::index::{
+    extract_intent_clauses, tokenize_query_terms, FieldWeights, HybridToolIndex, SemanticEmbedder,
+    SubwordHashEmbedder,
+};
 use crate::json_parse::parse_json;
 use crate::logic::LogicEngine;
 use crate::neural_router::{NeuralDecision, NeuralDecisionRouter};
@@ -75,6 +78,7 @@ pub struct ToolLattice {
     pub embedder: Arc<dyn SemanticEmbedder>,
     pub neural_router: Option<Arc<NeuralDecisionRouter>>,
     pub dual_stream_router: Option<Arc<DualStreamRouter>>,
+    pub neural_adapter: NeuralFastAdapter,
     v4_tool_embeds: Option<Vec<(String, Vec<f32>)>>,
     pub field_weights: FieldWeights,
     pub optimizer: GoldilocksOptimizer,
@@ -100,6 +104,7 @@ impl ToolLattice {
             embedder: Arc::new(SubwordHashEmbedder),
             neural_router: None,
             dual_stream_router: None,
+            neural_adapter: NeuralFastAdapter::new(),
             v4_tool_embeds: None,
             field_weights: FieldWeights::default(),
             optimizer: GoldilocksOptimizer::new(GoldilocksConfig::default(), LogicEngine::default()),
@@ -198,6 +203,19 @@ impl ToolLattice {
         self
     }
 
+    /// Formats a tool descriptor for `DualStreamRouter` (`TLD2`).
+    /// Models with `max_c_tokens >= 24` (`v6+`) receive compact parameter schema names
+    /// `tool_id(arg1, arg2, ...): description` (ToolRet / ToolRAG schema-aware matching),
+    /// while legacy `max_c_tokens = 18` checkpoints (`v4`/`v5.1`) keep `tool_id: description`.
+    fn format_v4_tool_text(t: &ToolDescriptor, max_c_tokens: usize) -> String {
+        if max_c_tokens >= 24 && !t.params.is_empty() {
+            let pnames: Vec<&str> = t.params.iter().take(4).map(|p| p.name.as_str()).collect();
+            format!("{}({}): {}", t.id, pnames.join(", "), t.description)
+        } else {
+            format!("{}: {}", t.id, t.description)
+        }
+    }
+
     /// Rebuilds the cached Stage-1 Potion-128 embeddings from the attached `DualStreamRouter`.
     pub fn rebuild_v4_embeds(&mut self) {
         let Some(router) = self.dual_stream_router.as_ref() else {
@@ -208,16 +226,18 @@ impl ToolLattice {
         let vecs = approved
             .iter()
             .map(|t| {
-                let txt = format!("{}: {}", t.id, t.description);
+                let txt = Self::format_v4_tool_text(t, max_c);
                 (t.id.clone(), router.embed_text(&txt, max_c))
             })
             .collect();
         self.v4_tool_embeds = Some(vecs);
     }
 
-    /// Runs the 2-tier v4 Dual-Stream cascade:
-    ///   Stage-1: Union-RRF of Tier-0 `HybridToolIndex` + built-in `TLD2` Potion-128 embeddings -> Top-16
-    ///   Stage-2: Permutation-Equivariant `DualStreamRouter` (`[T_i]` + `[ABS]` + `[SEC]` + `[MODE]`)
+    /// Runs the 2-tier v4/v6 Dual-Stream cascade:
+    ///   Stage-1: Clause-aware Union-RRF of Tier-0 `HybridToolIndex` + built-in `TLD2` Potion-128 -> Top-16
+    ///   Stage-2: Permutation-Equivariant `DualStreamRouter` (`[T_i]` + `[ABS]` + `[SEC]` + `[MODE]`),
+    ///            automatically decomposing multi-clause queries (`ToolReAGt` style) so secondary tools
+    ///            are never drowned out by a single dominant clause.
     ///   Stage-3: Coupled abstain/guard gating + symbolic Horn-clause prerequisite closure.
     pub fn plan_turn_v4(
         &mut self,
@@ -245,32 +265,66 @@ impl ToolLattice {
         let eval_map = self.optimizer.logic.evaluate_all(&approved, world);
         let is_ok = |id: &str| eval_map.get(id).is_none_or(|f| f.is_feasible());
         let top_k = router.config().max_candidates;
+        let max_c = router.config().max_c_tokens;
 
-        // Stage-1A: Tier-0 HybridToolIndex Top-K (logic-feasible only)
-        let idx = self.index.as_ref().expect("index built");
-        let tier0 = idx.score_top_candidates(query, self.embedder.as_ref(), top_k * 2);
-
-        // Stage-1B: Built-in TLD2 Potion-128 cosine Top-K (logic-feasible only)
-        let qv = router.embed_text(query, router.config().max_q_tokens);
-        let embeds = self.v4_tool_embeds.as_ref().expect("v4 embeds built");
-        let mut dense_scored: Vec<(&str, f32)> = embeds
-            .iter()
-            .filter(|(id, _)| is_ok(id))
-            .map(|(id, tv)| {
-                let dot: f32 = qv.iter().zip(tv.iter()).map(|(a, b)| a * b).sum();
-                (id.as_str(), dot)
-            })
+        // Detect genuine multi-clause queries (`>= 2` clauses with `>= 3` domain tokens each, cap 2)
+        let raw_clauses = extract_intent_clauses(query);
+        let substantive_clauses: Vec<String> = raw_clauses
+            .into_iter()
+            .filter(|c| tokenize_query_terms(c).len() >= 3)
+            .take(2)
             .collect();
-        dense_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let is_multi_clause = substantive_clauses.len() >= 2;
 
-        // Union-RRF fusion -> exact Top-K feasible candidates
+        // Stage-1A + 1B: Union-RRF fusion across full query (+ per-clause when multi-clause)
+        let idx = self.index.as_ref().expect("index built");
+        let embeds = self.v4_tool_embeds.as_ref().expect("v4 embeds built");
         let mut rrf: BTreeMap<String, f32> = BTreeMap::new();
-        for (rank, c) in tier0.iter().filter(|c| is_ok(&c.tool_id)).take(top_k).enumerate() {
-            *rrf.entry(c.tool_id.clone()).or_insert(0.0) += 1.0 / (12.0 + rank as f32);
+
+        let mut add_query_rrf = |q_str: &str, weight: f32, take_n: usize| {
+            let tier0 = idx.score_top_candidates(q_str, self.embedder.as_ref(), top_k * 2);
+            for (rank, c) in tier0.iter().filter(|c| is_ok(&c.tool_id)).take(take_n).enumerate() {
+                *rrf.entry(c.tool_id.clone()).or_insert(0.0) += weight / (12.0 + rank as f32);
+            }
+            let qv = router.embed_text(q_str, router.config().max_q_tokens);
+            let mut dense_scored: Vec<(&str, f32)> = embeds
+                .iter()
+                .filter(|(id, _)| is_ok(id))
+                .map(|(id, tv)| {
+                    let dot: f32 = qv.iter().zip(tv.iter()).map(|(a, b)| a * b).sum();
+                    (id.as_str(), dot)
+                })
+                .collect();
+            dense_scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (rank, (id, _)) in dense_scored.iter().take(take_n).enumerate() {
+                *rrf.entry((*id).to_string()).or_insert(0.0) += weight / (12.0 + rank as f32);
+            }
+            if !self.neural_adapter.is_empty() {
+                let q_terms = distinctive_fast_terms(q_str);
+                let oov_terms: BTreeSet<String> = q_terms
+                    .iter()
+                    .filter(|t| idx.doc_freq(t) == 0)
+                    .cloned()
+                    .collect();
+                for (id, _) in embeds.iter().filter(|(id, _)| is_ok(id)) {
+                    let boost = self
+                        .neural_adapter
+                        .stage1_boost(&qv, &q_terms, id, &oov_terms);
+                    if boost > 0.0 {
+                        *rrf.entry(id.clone()).or_insert(0.0) += weight * boost;
+                    }
+                }
+            }
+        };
+
+        add_query_rrf(query, 1.0, top_k);
+        if is_multi_clause {
+            let per_clause_k = (top_k / substantive_clauses.len()).clamp(4, 8);
+            for cl in &substantive_clauses {
+                add_query_rrf(cl, 0.85, per_clause_k);
+            }
         }
-        for (rank, (id, _)) in dense_scored.iter().take(top_k).enumerate() {
-            *rrf.entry((*id).to_string()).or_insert(0.0) += 1.0 / (12.0 + rank as f32);
-        }
+
         let mut fused: Vec<(String, f32)> = rrf.into_iter().collect();
         fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -279,11 +333,60 @@ impl ToolLattice {
         for (id, _) in fused.into_iter().take(top_k) {
             if let Some(desc) = self.registry.get(&id) {
                 candidate_ids.push(id);
-                candidate_texts.push(format!("{}: {}", desc.id, desc.description));
+                candidate_texts.push(Self::format_v4_tool_text(desc, max_c));
             }
         }
+        let cand_id_refs: Vec<&str> = candidate_ids.iter().map(String::as_str).collect();
         let cand_refs: Vec<&str> = candidate_texts.iter().map(String::as_str).collect();
-        let decision = router.decide(query, &cand_refs);
+        let full_oov: BTreeSet<String> = if self.neural_adapter.is_empty() {
+            BTreeSet::new()
+        } else {
+            distinctive_fast_terms(query)
+                .into_iter()
+                .filter(|t| idx.doc_freq(t) == 0)
+                .collect()
+        };
+        let mut decision = router.decide_with_adapter(
+            query,
+            &cand_id_refs,
+            &cand_refs,
+            &self.neural_adapter,
+            &full_oov,
+        );
+
+        // Stage-2B (ToolReAGt Clause-Level Multi-Tool Fusion):
+        // Only run per-clause passes when full-query routing found fewer primaries than
+        // substantive clauses (keeps P50/P95 fast!) and require strong clause confidence (>= 0.50).
+        if is_multi_clause {
+            let full_primaries = decision
+                .tool_probs
+                .iter()
+                .filter(|&&p| p >= tool_threshold)
+                .count();
+            if full_primaries < substantive_clauses.len() {
+                for cl in &substantive_clauses {
+                    let cl_dec = router.decide_with_adapter(
+                        cl,
+                        &cand_id_refs,
+                        &cand_refs,
+                        &self.neural_adapter,
+                        &full_oov,
+                    );
+                    let cl_max_p = cl_dec.tool_probs.iter().copied().fold(0.0f32, f32::max);
+                    for (dst, &src) in decision.tool_probs.iter_mut().zip(cl_dec.tool_probs.iter()) {
+                        if src >= 0.50 && src > *dst {
+                            *dst = src;
+                        }
+                    }
+                    if cl_dec.guard_prob > decision.guard_prob {
+                        decision.guard_prob = cl_dec.guard_prob;
+                    }
+                    if cl_max_p >= 0.60 && cl_dec.abstain_prob < decision.abstain_prob {
+                        decision.abstain_prob = cl_dec.abstain_prob;
+                    }
+                }
+            }
+        }
 
         let guard_flagged = decision.guard_prob >= 0.5;
         let max_tool_prob = decision.tool_probs.iter().copied().fold(0.0f32, f32::max);
@@ -302,9 +405,14 @@ impl ToolLattice {
                 .collect();
             scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
+            let max_primaries = if is_multi_clause {
+                (substantive_clauses.len() + 1).max(3)
+            } else {
+                3
+            };
             let mut primaries: Vec<String> = scored
                 .iter()
-                .take(3)
+                .take(max_primaries)
                 .filter(|(_, p)| *p >= tool_threshold)
                 .map(|(id, _)| (*id).to_string())
                 .collect();
@@ -515,11 +623,20 @@ impl ToolLattice {
                 }
             }
 
-            // Recall rescue: merge high-confidence neural selections (`p >= 0.70`) with Horn closure.
+            // Calibrated Recall Rescue:
+            // - When Tier-0 symbolic signal is weak (`max_sym_util < 0.35`) or online RSI fast-weights
+            //   are active, rescue confident neural picks (`p >= 0.70`).
+            // - When Tier-0 already has a strong primary match (`max_sym_util >= 0.35`), only rescue
+            //   ultra-confident neural picks (`p >= 0.90`) so distractors never pollute clean picks.
+            let rescue_floor = if max_sym_util < 0.35 || !self.neural_adapter.is_empty() {
+                0.70
+            } else {
+                0.90
+            };
             let approved = self.registry.approved_tools();
             let eval_map = self.optimizer.logic.evaluate_all(&approved, world);
             for id in &neural.selected_tool_ids {
-                if prob_map.get(id.as_str()).copied().unwrap_or(0.0) >= 0.70 {
+                if prob_map.get(id.as_str()).copied().unwrap_or(0.0) >= rescue_floor {
                     if let Some(feas) = eval_map.get(id) {
                         if !feas.is_feasible() {
                             continue;
@@ -557,11 +674,15 @@ impl ToolLattice {
             root.insert("aligner".into(), aligner_val);
         }
         root.insert("graph".into(), self.graph.to_json_value());
+        root.insert(
+            "neural_fast_adapter".into(),
+            self.neural_adapter.to_json_value(),
+        );
         JsonValue::Object(root).to_canonical_json()
     }
 
     /// Restores a previously exported learned-state snapshot (`OnlineToolAligner` +
-    /// `ToolTransitionGraph`) into this engine.
+    /// `ToolTransitionGraph` + `NeuralFastAdapter`) into this engine.
     pub fn import_learned_state_json(&mut self, json: &str) -> Result<()> {
         let parsed = parse_json(json)?;
         let root = parsed.as_object().ok_or_else(|| LatticeError::InvalidConfig {
@@ -573,12 +694,16 @@ impl ToolLattice {
         if let Some(graph_val) = root.get("graph") {
             self.graph = ToolTransitionGraph::from_json_value(graph_val)?;
         }
+        if let Some(nfa_val) = root.get("neural_fast_adapter") {
+            self.neural_adapter = NeuralFastAdapter::from_json_value(nfa_val)?;
+        }
         Ok(())
     }
 
     /// Records online execution feedback `(query, chosen_tool_id, success, hard_negatives)`
-    /// into the metric-learning aligner so org-specific jargon and confusable tool margins
-    /// improve continuously over time without ever overriding logic or security gates.
+    /// into BOTH Tier-0 `OnlineToolAligner` AND Loop-1 `NeuralFastAdapter` so org-specific
+    /// jargon and confusable tool margins improve continuously in `< 1 ms` without ever
+    /// overriding logic, policy, or `[SEC]` security gates.
     pub fn record_selection_feedback(
         &mut self,
         query: &str,
@@ -593,6 +718,15 @@ impl ToolLattice {
             hard_negatives,
             self.embedder.as_ref(),
         );
+        if let Some(router) = self.dual_stream_router.as_ref() {
+            self.neural_adapter.record_outcome(
+                router,
+                query,
+                chosen_tool_id,
+                success,
+                hard_negatives,
+            );
+        }
     }
 
     /// Plans a turn: computes the Goldilocks working set `S*`, compiles it into
