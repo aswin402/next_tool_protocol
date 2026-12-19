@@ -379,6 +379,17 @@ fn main() {
                 .unwrap_or("benchmarks/plan1/data/plan1_bundle.json");
             run_eval_rsi_v4(tld_path, bundle_path);
         }
+        "eval-toolret" => {
+            let Some(tld_path) = args.get(2) else {
+                eprintln!("usage: tool-lattice eval-toolret <model.tld> [toolret_eval.json]");
+                std::process::exit(1);
+            };
+            let bundle_path = args
+                .get(3)
+                .map(String::as_str)
+                .unwrap_or("benchmarks/plan1/data/toolret_official_200.json");
+            run_eval_toolret(tld_path, bundle_path);
+        }
         "eval-live-v008" => {
             let model = args
                 .get(2)
@@ -1341,4 +1352,119 @@ fn run_eval_rsi_v4(tld_path: &str, bundle_path: &str) {
     println!("Zero-Forgetting Gate (48 active + 4 abstain Plan 1 cases):");
     println!("  Before RSI: Pure Avg F1={g_p0:5.1}% | Hybrid Avg F1={g_h0:5.1}% | Abstain={g_a0}/4");
     println!("  After  RSI: Pure Avg F1={g_p2:5.1}% | Hybrid Avg F1={g_h2:5.1}% | Abstain={g_a2}/4");
+}
+
+fn run_eval_toolret(tld_path: &str, bundle_path: &str) {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use tool_lattice::dual_stream_router::DualStreamRouter;
+    use tool_lattice::json_parse::parse_json;
+    use tool_lattice::types::JsonValue;
+
+    let router = match DualStreamRouter::from_tld_file(Path::new(tld_path)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("load TLD2 error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let raw = match fs::read_to_string(bundle_path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("read ToolRet bundle `{bundle_path}` error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let root = parse_json(&raw).expect("parse ToolRet JSON");
+    let tasks = root
+        .as_object()
+        .and_then(|o| o.get("tasks"))
+        .and_then(|v| match v {
+            JsonValue::Array(a) => Some(a.as_slice()),
+            _ => None,
+        })
+        .unwrap_or(&[]);
+
+    let mut f1_sum = 0.0f64;
+    let mut rec_sum = 0.0f64;
+    let mut mrr_sum = 0.0f64;
+    let mut ndcg3_sum = 0.0f64;
+    let mut n = 0usize;
+    let mut lats_ms = Vec::with_capacity(tasks.len());
+
+    for t in tasks {
+        let Some(obj) = t.as_object() else { continue };
+        let query = obj.get("query").and_then(JsonValue::as_str).unwrap_or("");
+        let cands: Vec<String> = match obj.get("candidates") {
+            Some(JsonValue::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let pos_idx: BTreeSet<usize> = match obj.get("positive_indices") {
+            Some(JsonValue::Array(a)) => a
+                .iter()
+                .filter_map(|x| x.as_i64().map(|v| v as usize))
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        if cands.is_empty() || pos_idx.is_empty() {
+            continue;
+        }
+        let cand_refs: Vec<&str> = cands.iter().map(String::as_str).collect();
+        let t0 = std::time::Instant::now();
+        let dec = router.decide(query, &cand_refs);
+        lats_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        let mut order: Vec<(usize, f32)> = dec.tool_probs.iter().copied().enumerate().collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut pred: BTreeSet<usize> = order
+            .iter()
+            .filter(|(_, p)| *p >= 0.42)
+            .map(|(i, _)| *i)
+            .collect();
+        if pred.is_empty() {
+            if let Some(&(best_i, _)) = order.first() {
+                pred.insert(best_i);
+            }
+        }
+        let tp = pred.intersection(&pos_idx).count() as f64;
+        let pr = tp / pred.len().max(1) as f64;
+        let rc = tp / pos_idx.len() as f64;
+        f1_sum += if pr + rc > 0.0 { 2.0 * pr * rc / (pr + rc) } else { 0.0 };
+        rec_sum += rc;
+
+        let rank = order
+            .iter()
+            .position(|(i, _)| pos_idx.contains(i))
+            .map(|r| r + 1)
+            .unwrap_or(order.len());
+        mrr_sum += 1.0 / (rank as f64);
+
+        let mut dcg = 0.0f64;
+        for (r, (i, _)) in order.iter().take(3).enumerate() {
+            if pos_idx.contains(i) {
+                dcg += 1.0 / ((r + 2) as f64).log2();
+            }
+        }
+        let mut idcg = 0.0f64;
+        for r in 0..pos_idx.len().min(3) {
+            idcg += 1.0 / ((r + 2) as f64).log2();
+        }
+        ndcg3_sum += if idcg > 0.0 { dcg / idcg } else { 0.0 };
+        n += 1;
+    }
+
+    lats_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50 = lats_ms.get(lats_ms.len() / 2).copied().unwrap_or(0.0);
+    let nf = n.max(1) as f64;
+    println!(
+        "\n=== PURE-RUST EXTERNAL TOOLRET BENCHMARK ({n} HELD-OUT TASKS) ===\nF1={:.2}% | Recall={:.2}% | MRR@1={:.2}% | NDCG@3={:.2}% | P50={p50:.2} ms",
+        100.0 * f1_sum / nf,
+        100.0 * rec_sum / nf,
+        100.0 * mrr_sum / nf,
+        100.0 * ndcg3_sum / nf,
+    );
 }

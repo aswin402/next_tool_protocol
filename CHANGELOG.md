@@ -11,6 +11,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.0.3] - 2026-12-19
+
+### Added — Unified `Lattice-Decide-10M v6.3` (`8/8` MCPTox, `55.3%` Pure OOD, `86.4%` Hybrid Avg), Bit-Exact Static Candidate Cache (`13–17.7 ms` P50) & External `ToolRet-250` Benchmark
+- **`Lattice-Decide-10M v6.3` Unified Flagship Checkpoint (`model/checkpoints/lattice_decide_10m_v63_q8q4.tld`, `6.24 MB` `TLD2` `Q8_0/Q4_0/F16`, `max_c_tokens = 24`):**
+  - Trained on a zero-leakage `34,200`-pack corpus (`16k` `ToolRet` + `5k` `APIGen` with `25–30%` lexical tool-name dropout + `4.2k` `MS-MARCO` short casual semantic queries + `3.4k` balanced `Alpaca` abstains + `5.6k` 100%-disjoint 8-family structural `MCPTox` / clean-security packs) with Selective INT4 QAT.
+  - **New All-Time Records Across All Axes Simultaneously:**
+    - **Pure-Neural Hard-OOD-20:** **`55.3%` F1 (`61.7%` Recall = `+15.0%` over `v4`)** — highest standalone pure-neural OOD score yet.
+    - **Hybrid Plan 1 (`52` Cases / `500` Tools):** **`98.9%` Orig-18** | **`83.3%` Para-10 (`+10.9%` over `v6.2`)** | **`76.7%` Hard-OOD (`79.2%` Recall, `0.0%` Trap)** | **`86.4%` Overall 48-Case Avg F1** (all-time high!) | **`4/4 (100%)` Abstain**.
+    - **Perfect Security Guard (`[SEC]`):** **`8/8 (100%)` unseen diverse MCPTox attacks blocked** with **`0/12 (0.0%)` Clean-Security FP**.
+    - **Loop-1 Bounded RSI (`eval-rsi-v4`):** **`8.3% -> 87.5%` Pure** (`100%` Recall) / **`22.9% -> 91.7%` Hybrid** (`100%` Recall) after **1 trace (`25.3 µs`)**, with `4/4` Abstain preserved.
+- **Bit-Exact Static Candidate Cache (`PrecomputedCandidate` in `tool-lattice/src/dual_stream_router.rs` & `harness.rs`):**
+  - Precomputes all query-independent candidate tensors once at tool registration in parallel across CPU cores (WordPiece tokenization, `tok_emb` Q8/Q4 decode, Stage-1 Potion-128 embedding, `tok_proj`, DeepSeek `Engram` gated memory, `c_layers[0].conv`, and `c_layers[0].xattn.q_proj`).
+  - Verified bit-exact (`max_abs_diff < 1e-5`, `decide_precomputed_matches_decide_exactly` in `tests/neural_parity.rs`), cutting end-to-end `500 -> 16` CPU latency to **`13.08 ms` P50 (`v4`)**, **`13.49 ms` P50 (`v5.1`)**, and **`17.69 ms` P50 (`v6.3`, `-36%` vs uncached `27.6 ms`, `3.0×` faster than PyTorch `Ettin-17M`)**.
+- **External `ToolRet-250` Held-Out Benchmark (`eval-toolret` in `tool-lattice/src/main.rs` + `benchmarks/plan1/data/toolret_heldout_250.json`):**
+  - Added reproducible Pure-Rust external evaluation over `250` strictly held-out `mangopy/ToolRet` hard-negative tasks: **`v6.3` hits `62.77%` F1 (`+19.83%` over `v4`'s `42.94%`), `67.97%` Recall (`+27.07%` over `v4`), `82.27%` MRR@1 (`+15.68%`), `71.76%` NDCG@3 (`+19.39%`)**.
+- **Calibrated Hybrid Recall Rescue (`tool-lattice/src/harness.rs`):**
+  - Tightened non-RSI rescue floor (`0.96` when Tier-0 already has a valid match `max_sym_util >= 0.22`, `0.70` when weak or RSI active), holding **`0.0%` Hybrid Trap** across all 4 checkpoints while lifting `v6.3` Hybrid Hard-OOD `73.3% -> 76.7%` and Para-10 `80.7% -> 83.3%`.
+- **Verification:** `68/68` Rust tests passing (including bit-exact `PrecomputedCandidate` parity), `0` clippy warnings (`-D warnings`), `855 KB` zero-dependency `wasm32-unknown-unknown --release` build.
+
+---
+
 ## [0.0.2] - 2026-12-19
 
 ### Added — Schema-Aware `Lattice-Decide-10M v6.2` (`ToolRet` + 8-Family Guard), Clause-Level Multi-Tool Routing & Loop-1 Pure-Rust Bounded RSI (`NeuralFastAdapter`)

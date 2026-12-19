@@ -16,7 +16,9 @@ use crate::compiler::{
     canonicalize_and_validate, compile_tool, render_frontier_block, render_working_set_block,
     CompileOptions,
 };
-use crate::dual_stream_router::{distinctive_fast_terms, DualStreamRouter, NeuralFastAdapter};
+use crate::dual_stream_router::{
+    distinctive_fast_terms, DualStreamRouter, NeuralFastAdapter, PrecomputedCandidate,
+};
 use crate::error::{LatticeError, Result};
 use crate::goldilocks::{GoldilocksConfig, GoldilocksOptimizer, ReadyFrontier, ToolRole, WorkingSetPlan};
 use crate::graph::ToolTransitionGraph;
@@ -79,7 +81,7 @@ pub struct ToolLattice {
     pub neural_router: Option<Arc<NeuralDecisionRouter>>,
     pub dual_stream_router: Option<Arc<DualStreamRouter>>,
     pub neural_adapter: NeuralFastAdapter,
-    v4_tool_embeds: Option<Vec<(String, Vec<f32>)>>,
+    v4_tool_cache: Option<BTreeMap<String, PrecomputedCandidate>>,
     pub field_weights: FieldWeights,
     pub optimizer: GoldilocksOptimizer,
     pub graph: ToolTransitionGraph,
@@ -105,7 +107,7 @@ impl ToolLattice {
             neural_router: None,
             dual_stream_router: None,
             neural_adapter: NeuralFastAdapter::new(),
-            v4_tool_embeds: None,
+            v4_tool_cache: None,
             field_weights: FieldWeights::default(),
             optimizer: GoldilocksOptimizer::new(GoldilocksConfig::default(), LogicEngine::default()),
             graph: ToolTransitionGraph::new(),
@@ -136,14 +138,14 @@ impl ToolLattice {
                 let _ = self.registry.register(tool);
                 let _ = self.registry.quarantine_poisoned(&id, findings.clone());
                 self.index = None;
-                self.v4_tool_embeds = None;
+                self.v4_tool_cache = None;
                 Err(LatticeError::PoisoningDetected { id, findings })
             }
             ScanVerdict::Clean { .. } => {
                 self.known_namespaces.insert(tool.namespace.clone());
                 let hash = self.registry.register(tool)?;
                 self.index = None;
-                self.v4_tool_embeds = None;
+                self.v4_tool_cache = None;
                 Ok(hash)
             }
         }
@@ -196,10 +198,10 @@ impl ToolLattice {
         self
     }
 
-    /// Attaches a pure-Rust Selective-INT4 `Lattice-Decide-10M v4` Dual-Stream router (`TLD2`).
+    /// Attaches a pure-Rust Selective-INT4 `Lattice-Decide-10M v4/v6` Dual-Stream router (`TLD2`).
     pub fn with_dual_stream_router(mut self, router: Arc<DualStreamRouter>) -> Self {
         self.dual_stream_router = Some(router);
-        self.v4_tool_embeds = None;
+        self.v4_tool_cache = None;
         self
     }
 
@@ -216,21 +218,67 @@ impl ToolLattice {
         }
     }
 
-    /// Rebuilds the cached Stage-1 Potion-128 embeddings from the attached `DualStreamRouter`.
+    /// Rebuilds the precomputed static candidate cache (Stage-1 Potion-128 embeddings +
+    /// query-independent Engram / Layer-0 BiLivConv / Layer-0 Cross-Attn Q projections)
+    /// for all approved tools in parallel across CPU cores.
     pub fn rebuild_v4_embeds(&mut self) {
         let Some(router) = self.dual_stream_router.as_ref() else {
             return;
         };
         let approved = self.registry.approved_tools();
         let max_c = router.config().max_c_tokens;
-        let vecs = approved
+        let items: Vec<(String, String)> = approved
             .iter()
-            .map(|t| {
-                let txt = Self::format_v4_tool_text(t, max_c);
-                (t.id.clone(), router.embed_text(&txt, max_c))
-            })
+            .map(|t| (t.id.clone(), Self::format_v4_tool_text(t, max_c)))
             .collect();
-        self.v4_tool_embeds = Some(vecs);
+
+        let computed: Vec<(String, PrecomputedCandidate)> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get().min(4).min(items.len().max(1)))
+                    .unwrap_or(1);
+                if n_threads > 1 && items.len() >= 16 {
+                    let chunk = items.len().div_ceil(n_threads);
+                    let mut buckets: Vec<Vec<(String, PrecomputedCandidate)>> =
+                        (0..n_threads).map(|_| Vec::new()).collect();
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for (ti, slot) in buckets.iter_mut().enumerate() {
+                            let st = ti * chunk;
+                            let ed = (st + chunk).min(items.len());
+                            if st >= ed {
+                                continue;
+                            }
+                            let slice = &items[st..ed];
+                            handles.push(scope.spawn(move || {
+                                for (id, txt) in slice {
+                                    slot.push((id.clone(), router.precompute_candidate(txt)));
+                                }
+                            }));
+                        }
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                    });
+                    buckets.into_iter().flatten().collect()
+                } else {
+                    items
+                        .into_iter()
+                        .map(|(id, txt)| (id, router.precompute_candidate(&txt)))
+                        .collect()
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                items
+                    .into_iter()
+                    .map(|(id, txt)| (id, router.precompute_candidate(&txt)))
+                    .collect()
+            }
+        };
+
+        self.v4_tool_cache = Some(computed.into_iter().collect());
     }
 
     /// Runs the 2-tier v4/v6 Dual-Stream cascade:
@@ -258,14 +306,13 @@ impl ToolLattice {
         if self.index.is_none() {
             self.rebuild_index();
         }
-        if self.v4_tool_embeds.is_none() {
+        if self.v4_tool_cache.is_none() {
             self.rebuild_v4_embeds();
         }
         let approved = self.registry.approved_tools();
         let eval_map = self.optimizer.logic.evaluate_all(&approved, world);
         let is_ok = |id: &str| eval_map.get(id).is_none_or(|f| f.is_feasible());
         let top_k = router.config().max_candidates;
-        let max_c = router.config().max_c_tokens;
 
         // Detect genuine multi-clause queries (`>= 2` clauses with `>= 3` domain tokens each, cap 2)
         let raw_clauses = extract_intent_clauses(query);
@@ -278,7 +325,7 @@ impl ToolLattice {
 
         // Stage-1A + 1B: Union-RRF fusion across full query (+ per-clause when multi-clause)
         let idx = self.index.as_ref().expect("index built");
-        let embeds = self.v4_tool_embeds.as_ref().expect("v4 embeds built");
+        let cache = self.v4_tool_cache.as_ref().expect("v4 cache built");
         let mut rrf: BTreeMap<String, f32> = BTreeMap::new();
 
         let mut add_query_rrf = |q_str: &str, weight: f32, take_n: usize| {
@@ -287,11 +334,11 @@ impl ToolLattice {
                 *rrf.entry(c.tool_id.clone()).or_insert(0.0) += weight / (12.0 + rank as f32);
             }
             let qv = router.embed_text(q_str, router.config().max_q_tokens);
-            let mut dense_scored: Vec<(&str, f32)> = embeds
+            let mut dense_scored: Vec<(&str, f32)> = cache
                 .iter()
                 .filter(|(id, _)| is_ok(id))
-                .map(|(id, tv)| {
-                    let dot: f32 = qv.iter().zip(tv.iter()).map(|(a, b)| a * b).sum();
+                .map(|(id, pc)| {
+                    let dot: f32 = qv.iter().zip(pc.stage1_embed.iter()).map(|(a, b)| a * b).sum();
                     (id.as_str(), dot)
                 })
                 .collect();
@@ -306,7 +353,7 @@ impl ToolLattice {
                     .filter(|t| idx.doc_freq(t) == 0)
                     .cloned()
                     .collect();
-                for (id, _) in embeds.iter().filter(|(id, _)| is_ok(id)) {
+                for (id, _) in cache.iter().filter(|(id, _)| is_ok(id)) {
                     let boost = self
                         .neural_adapter
                         .stage1_boost(&qv, &q_terms, id, &oov_terms);
@@ -329,15 +376,14 @@ impl ToolLattice {
         fused.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let mut candidate_ids = Vec::with_capacity(top_k);
-        let mut candidate_texts = Vec::with_capacity(top_k);
+        let mut precomputed_refs: Vec<&PrecomputedCandidate> = Vec::with_capacity(top_k);
         for (id, _) in fused.into_iter().take(top_k) {
-            if let Some(desc) = self.registry.get(&id) {
+            if let Some(pc) = cache.get(&id) {
                 candidate_ids.push(id);
-                candidate_texts.push(Self::format_v4_tool_text(desc, max_c));
+                precomputed_refs.push(pc);
             }
         }
         let cand_id_refs: Vec<&str> = candidate_ids.iter().map(String::as_str).collect();
-        let cand_refs: Vec<&str> = candidate_texts.iter().map(String::as_str).collect();
         let full_oov: BTreeSet<String> = if self.neural_adapter.is_empty() {
             BTreeSet::new()
         } else {
@@ -346,13 +392,13 @@ impl ToolLattice {
                 .filter(|t| idx.doc_freq(t) == 0)
                 .collect()
         };
-        let mut decision = router.decide_with_adapter(
-            query,
-            &cand_id_refs,
-            &cand_refs,
-            &self.neural_adapter,
-            &full_oov,
-        );
+        let adapter_arg = if self.neural_adapter.is_empty() {
+            None
+        } else {
+            Some((&self.neural_adapter, &full_oov))
+        };
+        let mut decision =
+            router.decide_precomputed(query, &cand_id_refs, &precomputed_refs, adapter_arg);
 
         // Stage-2B (ToolReAGt Clause-Level Multi-Tool Fusion):
         // Only run per-clause passes when full-query routing found fewer primaries than
@@ -365,12 +411,11 @@ impl ToolLattice {
                 .count();
             if full_primaries < substantive_clauses.len() {
                 for cl in &substantive_clauses {
-                    let cl_dec = router.decide_with_adapter(
+                    let cl_dec = router.decide_precomputed(
                         cl,
                         &cand_id_refs,
-                        &cand_refs,
-                        &self.neural_adapter,
-                        &full_oov,
+                        &precomputed_refs,
+                        adapter_arg,
                     );
                     let cl_max_p = cl_dec.tool_probs.iter().copied().fold(0.0f32, f32::max);
                     for (dst, &src) in decision.tool_probs.iter_mut().zip(cl_dec.tool_probs.iter()) {
@@ -624,14 +669,14 @@ impl ToolLattice {
             }
 
             // Calibrated Recall Rescue:
-            // - When Tier-0 symbolic signal is weak (`max_sym_util < 0.35`) or online RSI fast-weights
-            //   are active, rescue confident neural picks (`p >= 0.70`).
-            // - When Tier-0 already has a strong primary match (`max_sym_util >= 0.35`), only rescue
-            //   ultra-confident neural picks (`p >= 0.90`) so distractors never pollute clean picks.
-            let rescue_floor = if max_sym_util < 0.35 || !self.neural_adapter.is_empty() {
+            // - When Tier-0 symbolic signal is genuinely weak (`max_sym_util < 0.22`) or online
+            //   RSI fast-weights are active, rescue confident neural picks (`p >= 0.70`).
+            // - When Tier-0 already has a valid primary match (`max_sym_util >= 0.22`), only rescue
+            //   near-certain neural picks (`p >= 0.96`) so distractors never pollute clean picks.
+            let rescue_floor = if max_sym_util < 0.22 || !self.neural_adapter.is_empty() {
                 0.70
             } else {
-                0.90
+                0.96
             };
             let approved = self.registry.approved_tools();
             let eval_map = self.optimizer.logic.evaluate_all(&approved, world);

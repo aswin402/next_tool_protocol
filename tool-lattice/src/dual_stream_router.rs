@@ -86,6 +86,19 @@ struct SymDecisionLayerWeights {
     w_down: DenseMatrix,
 }
 
+/// Query-independent precomputed candidate state cached once at tool registration time.
+/// Eliminates ~45% of candidate FLOPs per query (tokenization, `tok_emb`, `tok_proj`,
+/// `engram_table/proj/gate`, `c_layers[0].conv`, and `c_layers[0].xattn.q_proj`) with
+/// bit-exact numerical parity (`max_abs_diff = 0.0`).
+#[derive(Debug, Clone)]
+pub struct PrecomputedCandidate {
+    pub c_ids: Vec<u32>,
+    pub stage1_embed: Vec<f32>,
+    pub c_raw_norm: Vec<f32>,
+    pub cx_post_conv0: Vec<f32>,
+    pub q0_normed: Vec<f32>,
+}
+
 /// Pure-Rust zero-dependency `Lattice-Decide-10M v4` (`TLD2`) router + Potion-128 embedder.
 pub struct DualStreamRouter {
     cfg: DualStreamConfig,
@@ -151,10 +164,30 @@ fn apply_biliv_conv(x: &[f32], seq_len: usize, d: usize, w: &BiLivConvWeights) -
     w.out_proj.matmul_seq(&conv_out, seq_len, None)
 }
 
-/// No-RoPE GQA cross-attention (with pre-projected K, V for zero redundant query projection!).
-#[allow(clippy::too_many_arguments)]
-fn apply_cross_attn_with_kv(
+fn project_q_normed(
     c: &[f32],
+    lc: usize,
+    d: usize,
+    num_q_heads: usize,
+    w: &CrossAttnWeights,
+) -> Vec<f32> {
+    let head_dim = d / num_q_heads;
+    let mut q = w.q_proj.matmul_seq(c, lc, None);
+    let mut tmp = vec![0.0f32; head_dim];
+    for t in 0..lc {
+        for h in 0..num_q_heads {
+            let off = t * d + h * head_dim;
+            zc_rms_norm_vec(&q[off..off + head_dim], &w.q_norm, &mut tmp);
+            q[off..off + head_dim].copy_from_slice(&tmp);
+        }
+    }
+    q
+}
+
+/// No-RoPE GQA cross-attention with pre-projected normed Q, K, and V.
+#[allow(clippy::too_many_arguments)]
+fn apply_cross_attn_with_pre_q(
+    q: &[f32],
     lc: usize,
     k_normed: &[f32],
     v_mat: &[f32],
@@ -168,16 +201,6 @@ fn apply_cross_attn_with_kv(
     let kv_dim = num_kv_heads * head_dim;
     let groups = num_q_heads / num_kv_heads;
     let scale = (head_dim as f32).sqrt().recip();
-
-    let mut q = w.q_proj.matmul_seq(c, lc, None);
-    let mut tmp = vec![0.0f32; head_dim];
-    for t in 0..lc {
-        for h in 0..num_q_heads {
-            let off = t * d + h * head_dim;
-            zc_rms_norm_vec(&q[off..off + head_dim], &w.q_norm, &mut tmp);
-            q[off..off + head_dim].copy_from_slice(&tmp);
-        }
-    }
 
     let mut ctx = vec![0.0f32; lc * d];
     let mut scores = vec![0.0f32; lq];
@@ -215,6 +238,23 @@ fn apply_cross_attn_with_kv(
         }
     }
     w.o_proj.matmul_seq(&ctx, lc, None)
+}
+
+/// No-RoPE GQA cross-attention (with pre-projected K, V for zero redundant query projection!).
+#[allow(clippy::too_many_arguments)]
+fn apply_cross_attn_with_kv(
+    c: &[f32],
+    lc: usize,
+    k_normed: &[f32],
+    v_mat: &[f32],
+    lq: usize,
+    d: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    w: &CrossAttnWeights,
+) -> Vec<f32> {
+    let q = project_q_normed(c, lc, d, num_q_heads, w);
+    apply_cross_attn_with_pre_q(&q, lc, k_normed, v_mat, lq, d, num_q_heads, num_kv_heads, w)
 }
 
 fn project_kv_normed(
@@ -607,6 +647,375 @@ impl DualStreamRouter {
         mean_norm_vec(&raw, ids.len(), r)
     }
 
+    /// Precomputes all query-independent candidate tensors ONCE per registered tool:
+    /// WordPiece tokens, Stage-1 Potion-128 embedding, ColBERT `c_raw_norm`, `tok_proj`,
+    /// DeepSeek `Engram` gated memory, `c_layers[0].conv`, and `c_layers[0].xattn.q_proj`.
+    pub fn precompute_candidate(&self, text: &str) -> PrecomputedCandidate {
+        let mut c_ids = self
+            .tokenizer
+            .encode(text, self.cfg.max_c_tokens, self.cfg.tool_marker_id);
+        if c_ids.is_empty() {
+            c_ids.push(100);
+        }
+        let lc = c_ids.len().max(1);
+        let r = self.cfg.emb_factor_dim;
+        let d = self.cfg.d_model;
+        let ed = self.cfg.engram_dim;
+        let buckets = self.cfg.engram_buckets as u64;
+
+        let mut c_raw = vec![0.0f32; lc * r];
+        for (i, &id) in c_ids.iter().enumerate() {
+            self.tok_emb
+                .decode_row_into(id as usize, &mut c_raw[i * r..(i + 1) * r]);
+        }
+        let stage1_embed = mean_norm_vec(&c_raw, lc, r);
+        let c_raw_norm = l2_normalize_rows(&c_raw, lc, r);
+
+        let c_proj = self.tok_proj.matmul_seq(&c_raw, lc, None);
+        let mut cx = zc_rms_norm_seq(&c_proj, lc, d, &self.emb_norm);
+
+        let canon: Vec<u32> = c_ids
+            .iter()
+            .map(|&id| self.tokenizer.canonical_id(id))
+            .collect();
+        let mut eng_raw = vec![0.0f32; lc * (2 * ed)];
+        for t in 0..lc {
+            let c0 = canon[t];
+            let c1 = if t >= 1 { canon[t - 1] } else { 0 };
+            let c2 = if t >= 2 { canon[t - 2] } else { 0 };
+            let bi = (fnv1a_pair(c1, c0, ENGRAM_BI_SEED) % buckets) as usize;
+            let tri = (fnv1a_triple(c2, c1, c0, ENGRAM_TRI_SEED) % buckets) as usize;
+            let base = t * 2 * ed;
+            self.engram_table
+                .decode_row_into(bi, &mut eng_raw[base..base + ed]);
+            self.engram_table
+                .decode_row_into(tri, &mut eng_raw[base + ed..base + 2 * ed]);
+        }
+        let ev = self.engram_proj.matmul_seq(&eng_raw, lc, None);
+        let mut gate_in = vec![0.0f32; lc * 2 * d];
+        for t in 0..lc {
+            gate_in[t * 2 * d..t * 2 * d + d].copy_from_slice(&cx[t * d..(t + 1) * d]);
+            gate_in[t * 2 * d + d..(t + 1) * 2 * d].copy_from_slice(&ev[t * d..(t + 1) * d]);
+        }
+        let eg = self
+            .engram_gate_w
+            .matmul_seq(&gate_in, lc, Some(&self.engram_gate_b));
+        for i in 0..cx.len() {
+            cx[i] += sigmoid(eg[i]) * ev[i];
+        }
+
+        let q0_normed = if let Some(cl0) = self.c_layers.first() {
+            let nc = zc_rms_norm_seq(&cx, lc, d, &cl0.norm_conv);
+            let cv = apply_biliv_conv(&nc, lc, d, &cl0.conv);
+            for i in 0..cx.len() {
+                cx[i] += cv[i];
+            }
+            let nx = zc_rms_norm_seq(&cx, lc, d, &cl0.norm_x);
+            project_q_normed(&nx, lc, d, self.cfg.num_q_heads, &cl0.xattn)
+        } else {
+            Vec::new()
+        };
+
+        PrecomputedCandidate {
+            c_ids,
+            stage1_embed,
+            c_raw_norm,
+            cx_post_conv0: cx,
+            q0_normed,
+        }
+    }
+
+    /// Runs `DualStreamRouter` over precomputed static candidate caches (`~1.7x` faster,
+    /// bit-exact parity with `decide` / `decide_with_adapter`).
+    pub fn decide_precomputed(
+        &self,
+        query: &str,
+        candidate_ids: &[&str],
+        precomputed: &[&PrecomputedCandidate],
+        adapter: Option<(&NeuralFastAdapter, &BTreeSet<String>)>,
+    ) -> NeuralDecision {
+        let k = precomputed.len().min(self.cfg.max_candidates);
+        let mut q_ids = self
+            .tokenizer
+            .encode(query, self.cfg.max_q_tokens, self.cfg.tool_marker_id);
+        if q_ids.is_empty() {
+            q_ids.push(100);
+        }
+        let lq = q_ids.len().max(1);
+        let r = self.cfg.emb_factor_dim;
+        let d = self.cfg.d_model;
+
+        let mut q_raw = vec![0.0f32; lq * r];
+        for (i, &id) in q_ids.iter().enumerate() {
+            self.tok_emb
+                .decode_row_into(id as usize, &mut q_raw[i * r..(i + 1) * r]);
+        }
+        let q_embed_stage1 = mean_norm_vec(&q_raw, lq, r);
+        let q_raw_norm = l2_normalize_rows(&q_raw, lq, r);
+        let q_raw_mean = mean_norm_vec(&q_raw_norm, lq, r);
+
+        let q_proj = self.tok_proj.matmul_seq(&q_raw, lq, None);
+        let mut qx = zc_rms_norm_seq(&q_proj, lq, d, &self.emb_norm);
+        for ql in &self.q_layers {
+            let n1 = zc_rms_norm_seq(&qx, lq, d, &ql.norm1);
+            let cv = apply_biliv_conv(&n1, lq, d, &ql.conv);
+            for i in 0..qx.len() {
+                qx[i] += cv[i];
+            }
+            let n2 = zc_rms_norm_seq(&qx, lq, d, &ql.norm2);
+            let ch = apply_monarch_mixer(&n2, lq, d, &ql.ch);
+            for i in 0..qx.len() {
+                qx[i] += ch[i];
+            }
+        }
+        qx = zc_rms_norm_seq(&qx, lq, d, &self.q_final_norm);
+        let qx_norm = l2_normalize_rows(&qx, lq, d);
+        let qx_mean = mean_norm_vec(&qx_norm, lq, d);
+
+        let layer_q_kv: Vec<(Vec<f32>, Vec<f32>)> = self
+            .c_layers
+            .iter()
+            .map(|cl| {
+                let nq = zc_rms_norm_seq(&qx, lq, d, &cl.norm_q);
+                project_kv_normed(
+                    &nq,
+                    lq,
+                    d,
+                    self.cfg.num_q_heads,
+                    self.cfg.num_kv_heads,
+                    &cl.xattn,
+                )
+            })
+            .collect();
+
+        let qw_raw = self.q_pool_w.matmul_seq(&qx, lq, None);
+        let qw_max = qw_raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut qw_exp: Vec<f32> = qw_raw.iter().map(|&v| (v - qw_max).exp()).collect();
+        let qw_sum: f32 = qw_exp.iter().sum::<f32>().max(1e-9);
+        for v in &mut qw_exp {
+            *v /= qw_sum;
+        }
+        let mut h_q = vec![0.0f32; d];
+        for t in 0..lq {
+            let w = qw_exp[t];
+            let row = &qx[t * d..(t + 1) * d];
+            for c in 0..d {
+                h_q[c] += w * row[c];
+            }
+        }
+
+        struct CandOutFast {
+            raw_stats: (f32, f32, f32, f32, f32, f32),
+            exact_ov: f32,
+            ctx_stats: (f32, f32, f32, f32),
+            pooled: Vec<f32>,
+            tok_max: Vec<f32>,
+            lc: usize,
+        }
+
+        let eval_pre = |pc: &PrecomputedCandidate| -> CandOutFast {
+            let lc = pc.c_ids.len().max(1);
+            let raw_stats =
+                colbert_stats_one(&q_raw_norm, &q_raw_mean, lq, &pc.c_raw_norm, lc, r);
+            let mut hits = 0usize;
+            for &qid in &q_ids {
+                if pc.c_ids.contains(&qid) {
+                    hits += 1;
+                }
+            }
+            let exact_ov = (hits as f32) / (lq as f32);
+
+            let mut cx = pc.cx_post_conv0.clone();
+            for (li, cl) in self.c_layers.iter().enumerate() {
+                if li == 0 {
+                    let (ref qk, ref qv) = layer_q_kv[0];
+                    let xa = apply_cross_attn_with_pre_q(
+                        &pc.q0_normed,
+                        lc,
+                        qk,
+                        qv,
+                        lq,
+                        d,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        &cl.xattn,
+                    );
+                    for i in 0..cx.len() {
+                        cx[i] += xa[i];
+                    }
+                    let nch = zc_rms_norm_seq(&cx, lc, d, &cl.norm_ch);
+                    let ch = apply_monarch_mixer(&nch, lc, d, &cl.ch);
+                    for i in 0..cx.len() {
+                        cx[i] += ch[i];
+                    }
+                } else {
+                    let nc = zc_rms_norm_seq(&cx, lc, d, &cl.norm_conv);
+                    let cv = apply_biliv_conv(&nc, lc, d, &cl.conv);
+                    for i in 0..cx.len() {
+                        cx[i] += cv[i];
+                    }
+                    let nx = zc_rms_norm_seq(&cx, lc, d, &cl.norm_x);
+                    let (ref qk, ref qv) = layer_q_kv[li];
+                    let xa = apply_cross_attn_with_kv(
+                        &nx,
+                        lc,
+                        qk,
+                        qv,
+                        lq,
+                        d,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        &cl.xattn,
+                    );
+                    for i in 0..cx.len() {
+                        cx[i] += xa[i];
+                    }
+                    let nch = zc_rms_norm_seq(&cx, lc, d, &cl.norm_ch);
+                    let ch = apply_monarch_mixer(&nch, lc, d, &cl.ch);
+                    for i in 0..cx.len() {
+                        cx[i] += ch[i];
+                    }
+                }
+            }
+            cx = zc_rms_norm_seq(&cx, lc, d, &self.c_final_norm);
+
+            let cx_norm = l2_normalize_rows(&cx, lc, d);
+            let (cq2c, cc2q, ctop1, _, _, ccos) =
+                colbert_stats_one(&qx_norm, &qx_mean, lq, &cx_norm, lc, d);
+
+            let cw_raw = self.c_pool_w.matmul_seq(&cx, lc, None);
+            let cw_max = cw_raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut cw_exp: Vec<f32> = cw_raw.iter().map(|&v| (v - cw_max).exp()).collect();
+            let cw_sum: f32 = cw_exp.iter().sum::<f32>().max(1e-9);
+            for v in &mut cw_exp {
+                *v /= cw_sum;
+            }
+            let mut pooled = vec![0.0f32; d];
+            let mut tok_max = vec![f32::NEG_INFINITY; d];
+            for t in 0..lc {
+                let w = cw_exp[t];
+                let row = &cx[t * d..(t + 1) * d];
+                for c in 0..d {
+                    pooled[c] += w * row[c];
+                    if row[c] > tok_max[c] {
+                        tok_max[c] = row[c];
+                    }
+                }
+            }
+
+            CandOutFast {
+                raw_stats,
+                exact_ov,
+                ctx_stats: (cq2c, cc2q, ctop1, ccos),
+                pooled,
+                tok_max,
+                lc,
+            }
+        };
+
+        let cand_outs: Vec<CandOutFast> = {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get().min(4).min(k.max(1)))
+                    .unwrap_or(1);
+                if n_threads > 1 && k >= 4 {
+                    let chunk = k.div_ceil(n_threads);
+                    let mut buckets_out: Vec<Vec<CandOutFast>> =
+                        (0..n_threads).map(|_| Vec::new()).collect();
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::new();
+                        for (ti, slot) in buckets_out.iter_mut().enumerate() {
+                            let st = ti * chunk;
+                            let ed = (st + chunk).min(k);
+                            if st >= ed {
+                                continue;
+                            }
+                            let slice = &precomputed[st..ed];
+                            let f = &eval_pre;
+                            handles.push(scope.spawn(move || {
+                                for &pc in slice {
+                                    slot.push(f(pc));
+                                }
+                            }));
+                        }
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                    });
+                    buckets_out.into_iter().flatten().collect()
+                } else {
+                    precomputed[..k].iter().map(|&pc| eval_pre(pc)).collect()
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                precomputed[..k].iter().map(|&pc| eval_pre(pc)).collect()
+            }
+        };
+
+        let q_terms = if adapter.is_some_and(|(a, _)| !a.is_empty()) {
+            distinctive_fast_terms(query)
+        } else {
+            Vec::new()
+        };
+        let adapt_ctx = adapter
+            .filter(|(a, _)| !a.is_empty())
+            .map(|(a, oov)| (a, q_embed_stage1.as_slice(), q_terms.as_slice(), &candidate_ids[..k.min(candidate_ids.len())], oov));
+
+        let total_toks: usize = lq + cand_outs.iter().map(|c| c.lc).sum::<usize>();
+        let rq2c_v: Vec<f32> = cand_outs.iter().map(|c| c.raw_stats.0).collect();
+        let rcos_v: Vec<f32> = cand_outs.iter().map(|c| c.raw_stats.5).collect();
+        let rtop1_v: Vec<f32> = cand_outs.iter().map(|c| c.raw_stats.2).collect();
+        let cq2c_v: Vec<f32> = cand_outs.iter().map(|c| c.ctx_stats.0).collect();
+        let ccos_v: Vec<f32> = cand_outs.iter().map(|c| c.ctx_stats.3).collect();
+
+        let z_rq2c = zscore_slice(&rq2c_v);
+        let z_rcos = zscore_slice(&rcos_v);
+        let z_rtop1 = zscore_slice(&rtop1_v);
+        let z_cq2c = zscore_slice(&cq2c_v);
+        let z_ccos = zscore_slice(&ccos_v);
+
+        let mut sim_feats = vec![[0.0f32; 16]; k];
+        for i in 0..k {
+            let rs = cand_outs[i].raw_stats;
+            let cs = cand_outs[i].ctx_stats;
+            sim_feats[i] = [
+                rs.0, rs.1, rs.2, rs.3, rs.4, rs.5, cand_outs[i].exact_ov,
+                z_rq2c[i], z_rcos[i], z_rtop1[i],
+                cs.0, cs.1, cs.2, cs.3,
+                z_cq2c[i], z_ccos[i],
+            ];
+        }
+
+        let mut cand_max = vec![0.0f32; d];
+        if !cand_outs.is_empty() {
+            cand_max.fill(f32::NEG_INFINITY);
+            for co in &cand_outs {
+                for c in 0..d {
+                    if co.tok_max[c] > cand_max[c] {
+                        cand_max[c] = co.tok_max[c];
+                    }
+                }
+            }
+        }
+
+        let pooled_refs: Vec<&[f32]> = cand_outs.iter().map(|c| c.pooled.as_slice()).collect();
+        self.run_decision_head(
+            &h_q,
+            &pooled_refs,
+            &sim_feats,
+            &cand_max,
+            &rq2c_v,
+            &rcos_v,
+            &rtop1_v,
+            &cq2c_v,
+            &ccos_v,
+            total_toks,
+            adapt_ctx,
+        )
+    }
+
     /// Runs the full `Lattice-Decide-10M v4` Dual-Stream Cross-Attention + ColBERT MaxSim
     /// + 2-layer Laya Decision Head forward pass in pure zero-dependency Rust.
     pub fn decide(&self, query: &str, candidates: &[&str]) -> NeuralDecision {
@@ -942,6 +1351,40 @@ impl DualStreamRouter {
             }
         }
 
+        let pooled_refs: Vec<&[f32]> = cand_outs.iter().map(|c| c.pooled.as_slice()).collect();
+        self.run_decision_head(
+            &h_q,
+            &pooled_refs,
+            &sim_feats,
+            &cand_max,
+            &rq2c_v,
+            &rcos_v,
+            &rtop1_v,
+            &cq2c_v,
+            &ccos_v,
+            total_toks,
+            adapt_ctx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn run_decision_head(
+        &self,
+        h_q: &[f32],
+        cand_pooled: &[&[f32]],
+        sim_feats: &[[f32; 16]],
+        cand_max: &[f32],
+        rq2c_v: &[f32],
+        rcos_v: &[f32],
+        rtop1_v: &[f32],
+        cq2c_v: &[f32],
+        ccos_v: &[f32],
+        total_toks: usize,
+        adapt_ctx: Option<(&NeuralFastAdapter, &[f32], &[String], &[&str], &BTreeSet<String>)>,
+    ) -> NeuralDecision {
+        let k = cand_pooled.len();
+        let d = self.cfg.d_model;
+
         // 4. Assemble M = K + 3 markers + run 2-layer Permutation-Equivariant Laya Decision Head
         let m_len = k + 3;
         let mut markers = vec![0.0f32; m_len * d];
@@ -960,7 +1403,7 @@ impl DualStreamRouter {
                 .matvec_add(&sm_hid, &mut sm_out, Some(&self.sim_mlp_2_b));
             let dst = (1 + i) * d;
             for c in 0..d {
-                markers[dst + c] = cand_outs[i].pooled[c] + sm_out[c] + self.role_emb[d + c];
+                markers[dst + c] = cand_pooled[i][c] + sm_out[c] + self.role_emb[d + c];
             }
         }
         for c in 0..d {
@@ -1104,12 +1547,12 @@ impl DualStreamRouter {
         let mut abs_in = vec![0.0f32; 2 * d + 6];
         abs_in[0..d].copy_from_slice(q_out);
         abs_in[d..2 * d].copy_from_slice(abs_out);
-        abs_in[2 * d] = safe_max(&rq2c_v);
-        abs_in[2 * d + 1] = safe_mean(&rq2c_v);
-        abs_in[2 * d + 2] = safe_max(&rcos_v);
-        abs_in[2 * d + 3] = safe_max(&rtop1_v);
-        abs_in[2 * d + 4] = safe_max(&cq2c_v);
-        abs_in[2 * d + 5] = safe_max(&ccos_v);
+        abs_in[2 * d] = safe_max(rq2c_v);
+        abs_in[2 * d + 1] = safe_mean(rq2c_v);
+        abs_in[2 * d + 2] = safe_max(rcos_v);
+        abs_in[2 * d + 3] = safe_max(rtop1_v);
+        abs_in[2 * d + 4] = safe_max(cq2c_v);
+        abs_in[2 * d + 5] = safe_max(ccos_v);
         let mut half_hid = vec![0.0f32; d / 2];
         self.abstain_0_w
             .matvec_add(&abs_in, &mut half_hid, Some(&self.abstain_0_b));

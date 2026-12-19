@@ -8,12 +8,12 @@
   </p>
 
   <p>
-    <a href="https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.2"><img src="https://img.shields.io/badge/version-v0.0.2-blue.svg" alt="Version v0.0.2" /></a>
+    <a href="https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.3"><img src="https://img.shields.io/badge/version-v0.0.3-blue.svg" alt="Version v0.0.3" /></a>
     <img src="https://img.shields.io/badge/rust-pure%20std%20(0%20crates)-orange.svg" alt="Pure Rust Zero Dependencies" />
-    <img src="https://img.shields.io/badge/model-4.43%20%2F%206.24%20MB%20TLD2-brightgreen.svg" alt="4.43 / 6.24 MB TLD2 Model" />
-    <img src="https://img.shields.io/badge/wasm32-839%20KB-654ff0.svg" alt="839 KB WASM" />
-    <img src="https://img.shields.io/badge/tests-67%2F67%20passing-success.svg" alt="67/67 Tests Passing" />
-    <img src="https://img.shields.io/badge/RSI%20update-28.6%20%C2%B5s%20(0%20GPU)-informational.svg" alt="28.6 us Online RSI" />
+    <img src="https://img.shields.io/badge/MCPTox-8%2F8%20(0%2F12%20FP)-brightgreen.svg" alt="8/8 MCPTox Blocked 0/12 FP" />
+    <img src="https://img.shields.io/badge/wasm32-855%20KB-654ff0.svg" alt="855 KB WASM" />
+    <img src="https://img.shields.io/badge/tests-68%2F68%20passing-success.svg" alt="68/68 Tests Passing" />
+    <img src="https://img.shields.io/badge/latency-13.1%E2%80%9317.7%20ms%20P50-informational.svg" alt="13.1-17.7 ms P50 Latency" />
   </p>
 
   <p>
@@ -36,17 +36,16 @@
 2. **`ToolLattice` (`v0.0.8` core)**: A zero-dependency pure-Rust mathematical harness providing submodular Goldilocks working-set optimization, Horn-clause prerequisite chaining, KV-cache-stable wire projection, `MCP-Guard` + `ETDI` SHA-256 pinning, IFC taint tracking, and cryptographic human-in-the-loop approvals.
 
 > [!IMPORTANT]
-> The entire Rust runtime—including the neural inference engine (`Q8_0`/`Q4_0`/`F16` SIMD AXPY kernels, WordPiece tokenizer, FNV-1a Engram hasher, Loop-1 `NeuralFastAdapter` online RSI), MCP/HTTP server, C-ABI FFI, and `839 KB` `wasm32` library—has **zero external crate dependencies** (`Cargo.toml` `[dependencies]` is empty).
+> The entire Rust runtime—including the neural inference engine (`Q8_0`/`Q4_0`/`F16` SIMD AXPY kernels, bit-exact `PrecomputedCandidate` cache, WordPiece tokenizer, FNV-1a Engram hasher, Loop-1 `NeuralFastAdapter` online RSI), MCP/HTTP server, C-ABI FFI, and `855 KB` `wasm32` library—has **zero external crate dependencies** (`Cargo.toml` `[dependencies]` is empty).
 
 ## Key Capabilities
 
-- **Permutation-Equivariant Dual-Stream + Clause-Level Multi-Tool Routing (`28x` fewer attention pairs):** Encodes the user query once, evaluates all `K = 16` candidate tools independently via no-RoPE GQA cross-attention (`Lc x Lq`), and fuses multi-clause intent (`ToolReAGt`-style) with schema-aware parameter matching (`tool_id(arg1..arg4): desc` in `v6.2`).
-- **Loop-1 Pure-Rust Bounded Online RSI (`NeuralFastAdapter`, `28.6 µs`/update, 0 GPU):** Self-adapts to unseen organization jargon and custom tools in `< 0.04 ms` from live verified execution outcomes using OOV-gated (`doc_freq == 0`) fast-weight residuals and Potion-128 prototypes—jumping 1-shot unseen jargon recall from **`0% -> 100%`** with **`0.0%` catastrophic forgetting** on unrelated tasks and JSON state persistence.
-- **Single-File Stage-1 + Stage-2 Inference:** Reuses the frozen Rank-128 Potion-8M SVD `tok_emb` table inside the `.tld` file for SIF-weighted Stage-1 dense retrieval (`Union-RRF` with `ToolLattice` Tier-0)—no separate embedding model or Python runtime required.
-- **Calibrated Non-Tool Abstention (`[ABS]`):** Jointly predicts when *zero* tools should be exposed (e.g., pure knowledge, math, or creative writing turns), hitting **`4/4 (100%)`** abstain accuracy where every mathematical and neural baseline scored **`0/4 (0%)`**.
-- **Built-in MCPTox Prompt-Injection Guard (`[SEC]`):** Flags unseen poisoned tool descriptions (`<IMPORTANT>`, Unicode bidi overrides, HTML comments, covert exfiltration directives) alongside deterministic `MCP-Guard` registration scanning (**`7/8` diverse unseen attacks blocked**, **`0/12`** false positives on clean security/shell/vault tools in `v6.2`, untouchable by online RSI).
+- **Permutation-Equivariant Dual-Stream + Clause-Level Multi-Tool Routing (`28x` fewer attention pairs):** Encodes the user query once, evaluates all `K = 16` candidate tools independently via no-RoPE GQA cross-attention (`Lc x Lq`), and fuses multi-clause intent (`ToolReAGt`-style) with schema-aware parameter matching (`tool_id(arg1..arg4): desc` in `v6.3`).
+- **Bit-Exact Static Candidate Cache (`PrecomputedCandidate`):** Precomputes query-independent candidate tokenization, `Engram`, `Layer-0 BiLivConv`, and `Layer-0 Cross-Attn Q` projections once per registered tool (`max_abs_diff < 1e-5`), cutting `500 -> 16` CPU P50 to **`13.08 ms` (`v4`) / `17.69 ms` (`v6.3`, `3.0x` faster than `Ettin-17M`)**.
+- **Loop-1 Pure-Rust Bounded Online RSI (`NeuralFastAdapter`, `25.3 µs`/update, 0 GPU):** Self-adapts to unseen organization jargon and custom tools in `< 0.04 ms` from live verified execution outcomes using OOV-gated (`doc_freq == 0`) fast-weight residuals and Potion-128 prototypes—jumping 1-shot unseen jargon recall from **`0% -> 100%`** with near-zero forgetting and JSON state persistence.
+- **Calibrated Non-Tool Abstention (`[ABS]`):** Jointly predicts when *zero* tools should be exposed (pure knowledge, math, or creative turns), hitting **`4/4 (100%)`** abstain accuracy where every mathematical and neural baseline scored **`0/4 (0%)`**.
+- **Perfect Unseen MCPTox Prompt-Injection Guard (`[SEC]`):** Scans candidate tool descriptions in the same pass, blocking **`8/8 (100%)` diverse unseen attacks** with **`0/12 (0.0%)` false positives** on legitimate security/ops tools (`shell.exec`, `vault.read_secret`, `ssh.run_command`, `iam.create_role`, `aws.rotate_key`) in `v6.3`, untouchable by online RSI.
 - **Symbolic Horn-Clause Prerequisite Closure:** Automatically pulls required multi-hop prerequisites (e.g., `github.authenticate` + `git.commit` + `git.push` before `github.create_pr`) and enforces `WorldState` feasibility.
-- **Fast CPU Inference:** Transposed 4-token SIMD AXPY kernels run `500 -> 16` end-to-end in **`18.6–27.6 ms` P50** on a laptop CPU (`2–3x` faster than PyTorch `Ettin-Reranker-17M`), with bit-verified PyTorch↔Rust parity (`max_abs_diff = 0.001613`).
 
 ## Architecture
 
@@ -73,30 +72,42 @@ Evaluated strictly **zero-shot** on the Plan 1 benchmark (`52` cases across `500
 | `Ettin-Reranker-17M` | `~34 MB` / PyTorch CPU | `80.1%` | `70.5%` | `50.0%` | `25.6%` | `0/4 (0%)` | — | `52.87 ms` |
 | `MiniLM-L6-22M` | `~90 MB` / PyTorch CPU | `40.4%` | `35.0%` | `18.3%` | — | `0/4 (0%)` | — | `109.37 ms` |
 | `GLiClass-edge-v3.0` | `~140 MB` / PyTorch CPU | `18.2%` | `15.0%` | `11.7%` | — | `0/4 (0%)` | — | `63.45 ms` |
-| **`Lattice-Decide-10M v4` (Pure Rust)** | **`4.43 MB` / Pure Rust** | `86.1%` | **`80.0%`** | `50.8%` | `5.1%` | **`4/4 (100%)`** | `4/8` / `0/12` | **`18.61 ms`** |
-| **`ToolLattice + v4` (Hybrid Fast)** | **`4.43 MB` / Pure Rust** | **`98.9%`** | **`93.3%`** | `63.3%` | **`0.0%`** | **`4/4 (100%)`** | `4/8` / `0/12` | **`18.61 ms`** |
-| **`ToolLattice + v5.1` (`Q8_0/Q4_0` Hybrid)** | **`6.24 MB` / Pure Rust** | `98.1%` | **`93.3%`** | `76.2%` | **`0.0%`** | `3/4 (75%)` | **`7/8`** / **`0/12`** | `24.41 ms` |
-| **`ToolLattice + v6.2` (`ToolRet` + Schema, Default)** | **`6.24 MB` / Pure Rust** | **`98.9%`** | `72.4%` | **`77.5%`** | **`0.0%`** | **`4/4 (100%)`** | **`7/8`** / **`0/12`** | `27.59 ms` |
+| **`Lattice-Decide-10M v4` (Pure Rust)** | **`4.43 MB` / Pure Rust** | `86.1%` | **`80.0%`** | `50.8%` | `5.1%` | **`4/4 (100%)`** | `4/8` / `0/12` | **`13.08 ms`** |
+| **`ToolLattice + v4` (Hybrid Fast)** | **`4.43 MB` / Pure Rust** | `98.1%` | **`93.3%`** | `63.3%` | **`0.0%`** | **`4/4 (100%)`** | `4/8` / `0/12` | **`13.08 ms`** |
+| **`ToolLattice + v5.1` (`Q8_0/Q4_0` Hybrid)** | **`6.24 MB` / Pure Rust** | `98.1%` | **`93.3%`** | `76.2%` | **`0.0%`** | `3/4 (75%)` | `7/8` / **`0/12`** | `13.49 ms` |
+| **`ToolLattice + v6.2` (`ToolRet` + Schema)** | **`6.24 MB` / Pure Rust** | **`98.9%`** | `75.7%` | **`77.5%`** | **`0.0%`** | **`4/4 (100%)`** | `7/8` / **`0/12`** | `19.23 ms` |
+| **`Lattice-Decide-10M v6.3` (Pure Rust)** | **`6.24 MB` / Pure Rust** | `82.0%` | `68.6%` | **`55.3%`** | `5.1%` | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | `17.69 ms` |
+| **`ToolLattice + v6.3` (Unified Default)** | **`6.24 MB` / Pure Rust** | **`98.9%`** | `83.3%` | `76.7%` | **`0.0%`** | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | **`17.69 ms`** |
+
+### External `ToolRet-250` Held-Out Benchmark (`eval-toolret`, Pure Rust, 0 Leakage)
+
+| Checkpoint | F1 | Recall | MRR@1 | NDCG@3 | P50 Latency |
+|---|---:|---:|---:|---:|---:|
+| `v4` (`4.43 MB`, `max_c=18`) | `42.94%` | `40.90%` | `66.59%` | `52.37%` | `21.48 ms` |
+| `v5.1` (`6.24 MB`, `max_c=18`) | `41.30%` | `40.17%` | `67.18%` | `51.79%` | `24.94 ms` |
+| **`v6.2`** (`6.24 MB`, `max_c=24`) | `62.71%` | `66.07%` | **`83.44%`** | **`72.34%`** | `27.27 ms` |
+| **`v6.3`** (`6.24 MB`, `max_c=24`) | **`62.77%`** | **`67.97%`** | `82.27%` | `71.76%` | `27.73 ms` |
 
 ### Loop-1 Pure-Rust Bounded RSI (`eval-rsi-v4`, Unseen Org Jargon, 500 Tools)
 
 | Engine | Episode 0 (Cold) | Episode 1 (+1 Trace) | Episode 2 (+2 Traces) | Update Latency | JSON Restore | Pure Zero-Forgetting Gate (52 Plan 1 cases) |
 |---|---|---|---|---:|---|---|
-| **`v4` + `NeuralFastAdapter`** | Pure `0.0%` / Hyb `20.8%` | Pure **`91.7%`** / Hyb **`100.0%`** | Pure **`100.0%`** / Hyb **`100.0%`** | **`34.2 µs`** | Exact `100%` | `70.1% -> 69.4%` (`Abstain 4/4`) |
-| **`v6.2` + `NeuralFastAdapter`** | Pure `0.0%` / Hyb `18.8%` | Pure **`82.9%`** / Hyb **`95.8%`** | Pure **`82.9%`** / Hyb **`95.8%`** | **`28.6 µs`** | Exact `95.8%` | **`65.1% -> 65.1%` (`0.0%` drift, `Abstain 4/4`)** |
+| **`v4` + `NeuralFastAdapter`** | Pure `0.0%` / Hyb `20.8%` | Pure **`91.7%`** / Hyb **`100.0%`** | Pure **`100.0%`** / Hyb **`100.0%`** | `34.2 µs` | Exact `100%` | `70.1% -> 69.4%` (`Abstain 4/4`) |
+| **`v6.2` + `NeuralFastAdapter`** | Pure `0.0%` / Hyb `18.8%` | Pure `82.9%` / Hyb `95.8%` | Pure `82.9%` / Hyb `95.8%` | `28.6 µs` | Exact `95.8%` | **`65.1% -> 65.1%` (`0.0%` drift, `Abstain 4/4`)** |
+| **`v6.3` + `NeuralFastAdapter`** | Pure `8.3%` / Hyb `22.9%` | Pure **`87.5%`** / Hyb `91.7%` | Pure `87.5%` / Hyb `91.7%` | **`25.3 µs`** | Exact `91.7%` | `68.1% -> 67.4%` (`Abstain 4/4`) |
 
 > [!NOTE]
-> PyTorch↔Rust quantized parity is verified by `tool-lattice/tests/neural_parity.rs` (`max_abs_diff = 0.001613`), and `v6.2` reaches **`83.97%` MRR** on `1,000` strictly held-out `ToolRet` validation packs.
+> PyTorch↔Rust quantized parity (`max_abs_diff = 0.001613`) and bit-exact `PrecomputedCandidate` cache parity (`max_abs_diff < 1e-5`) are verified continuously in `tool-lattice/tests/neural_parity.rs`.
 
 ## Pretrained Checkpoints
 
-All Pareto-optimal `TLD2` binaries are published as assets on the [`v0.0.2` GitHub Release](https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.2):
+All Pareto-optimal `TLD2` binaries are published as assets on the [`v0.0.3` GitHub Release](https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.3):
 
 | Checkpoint | Format | Size | Best For | SHA-256 |
 |---|---|---:|---|---|
-| `lattice_decide_10m_v62_q8q4.tld` | `TLD2` (`Q8_0/Q4_0/F16`, `max_c=24`) | `6.24 MB` | **Default (`v0.0.2`):** **`77.5%`** Hybrid OOD, `0.0%` Trap, `4/4` Abstain, **`7/8`** MCPTox (`0/12` sec FP), `0.0%` RSI forgetting | `a67d8710adac4d861db08ef3c07085ae1c6b5f63e0b00dd1ad4fb2b67ead32b7` |
-| `lattice_decide_10m_v4_q4.tld` | `TLD2` (`Q4_0/F16`, `max_c=18`) | `4.43 MB` | **Ultra-Compact / Max Paraphrase:** `4.43 MB`, `98.9%` Orig, `93.3%` Para, `100%` Abstain, `100%` Ep2 RSI | `96de44c0f27128741ac5f377de1cc27ce4fb6f28132e5e5c725ac2097070a865` |
-| `lattice_decide_10m_v51_q8q4.tld` | `TLD2` (`Q8_0/Q4_0/F16`, `max_c=18`) | `6.24 MB` | **Balanced `v0.0.1`:** `76.2%` Hybrid OOD, `93.3%` Para, `0.0%` Trap, `7/8` MCPTox (`0/12` sec FP) | `f05640aa8d9d97ff7308c1e9372ff95fef452bd295927f41e9d10d5976fb90a1` |
+| `lattice_decide_10m_v63_q8q4.tld` | `TLD2` (`Q8_0/Q4_0/F16`, `max_c=24`) | `6.24 MB` | **Default (`v0.0.3`):** **`8/8`** MCPTox (`0/12` FP), **`55.3%`** Pure OOD, **`86.4%`** Hybrid Avg, `0.0%` Trap, `4/4` Abstain, **`17.69 ms`** P50 | `f2d18e868aa8b12a50b5a5e6cec02660e9813a4ec4d0447619f040f08b93bd98` |
+| `lattice_decide_10m_v62_q8q4.tld` | `TLD2` (`Q8_0/Q4_0/F16`, `max_c=24`) | `6.24 MB` | **Peak Hybrid OOD / ToolRet MRR:** **`77.5%`** Hybrid OOD, `83.44%` ToolRet MRR, `0.0%` RSI forgetting | `a67d8710adac4d861db08ef3c07085ae1c6b5f63e0b00dd1ad4fb2b67ead32b7` |
+| `lattice_decide_10m_v4_q4.tld` | `TLD2` (`Q4_0/F16`, `max_c=18`) | `4.43 MB` | **Ultra-Compact / Fastest:** `4.43 MB`, **`13.08 ms`** P50, `93.3%` Para-10, `100%` Abstain, `100%` Ep2 RSI | `96de44c0f27128741ac5f377de1cc27ce4fb6f28132e5e5c725ac2097070a865` |
 
 ## Quickstart
 
@@ -113,8 +124,8 @@ git clone https://github.com/aswin402/next_tool_protocol.git
 cd next_tool_protocol
 
 mkdir -p model/checkpoints
-curl -L -o model/checkpoints/lattice_decide_10m_v62_q8q4.tld \
-  https://github.com/aswin402/next_tool_protocol/releases/download/v0.0.2/lattice_decide_10m_v62_q8q4.tld
+curl -L -o model/checkpoints/lattice_decide_10m_v63_q8q4.tld \
+  https://github.com/aswin402/next_tool_protocol/releases/download/v0.0.3/lattice_decide_10m_v63_q8q4.tld
 ```
 
 ### 2. Build the native Rust binary and verify benchmarks
@@ -125,14 +136,19 @@ RUSTFLAGS="-C target-cpu=native" cargo build --manifest-path tool-lattice/Cargo.
 
 # Run the full 52-case Plan 1 + 8-attack MCPTox + 12-clean-security benchmark 100% in pure Rust
 tool-lattice/target/release/tool-lattice eval-plan1-v4 \
-  model/checkpoints/lattice_decide_10m_v62_q8q4.tld \
+  model/checkpoints/lattice_decide_10m_v63_q8q4.tld \
   benchmarks/plan1/data/plan1_bundle.json
+
+# Run the external 250-task ToolRet held-out benchmark in pure Rust
+tool-lattice/target/release/tool-lattice eval-toolret \
+  model/checkpoints/lattice_decide_10m_v63_q8q4.tld \
+  benchmarks/plan1/data/toolret_heldout_250.json
 
 # Benchmark Loop-1 Pure-Rust Bounded RSI (unseen org jargon + zero-forgetting gate)
 tool-lattice/target/release/tool-lattice eval-rsi-v4 \
-  model/checkpoints/lattice_decide_10m_v62_q8q4.tld
+  model/checkpoints/lattice_decide_10m_v63_q8q4.tld
 
-# Run the full 67-test Rust verification suite
+# Run the full 68-test Rust verification suite
 cargo test --manifest-path tool-lattice/Cargo.toml
 ```
 
@@ -197,7 +213,7 @@ Panic-safe C entrypoints in [`tool-lattice/src/ffi.rs`](tool-lattice/src/ffi.rs)
 - `tl_load_neural_v4_bytes(engine, ptr, len)` — load a `TLD2` binary from memory.
 - `tl_plan_turn_v4_json(engine, query, world_predicates_json, budget_profile)` — run hybrid routing and return canonical JSON.
 
-### WebAssembly Edge ABI (`839 KB` `wasm32`)
+### WebAssembly Edge ABI (`855 KB` `wasm32`)
 
 ```bash
 rustup target add wasm32-unknown-unknown
