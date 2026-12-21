@@ -8,12 +8,12 @@
   </p>
 
   <p>
-    <a href="https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.4"><img src="https://img.shields.io/badge/version-v0.0.4-blue.svg" alt="Version v0.0.4" /></a>
+    <a href="https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.5"><img src="https://img.shields.io/badge/version-v0.0.5-blue.svg" alt="Version v0.0.5" /></a>
     <img src="https://img.shields.io/badge/rust-pure%20std%20(0%20crates)-orange.svg" alt="Pure Rust Zero Dependencies" />
     <img src="https://img.shields.io/badge/MCPTox-8%2F8%20(0%2F12%20FP)-brightgreen.svg" alt="8/8 MCPTox Blocked 0/12 FP" />
     <img src="https://img.shields.io/badge/wasm32-875%20KB-654ff0.svg" alt="875 KB WASM" />
     <img src="https://img.shields.io/badge/tests-70%2F70%20passing-success.svg" alt="70/70 Tests Passing" />
-    <img src="https://img.shields.io/badge/latency-7.35%20ms%20P50-informational.svg" alt="7.35 ms P50 Latency" />
+    <img src="https://img.shields.io/badge/latency-7.96%20ms%20P50-informational.svg" alt="7.96 ms P50 Latency" />
   </p>
 
   <p>
@@ -32,7 +32,7 @@
 
 **Next Tool Protocol** gives AI agent harnesses a fast, calibrated, non-autoregressive **System-1 decision layer** in front of any LLM or SLM. Instead of dumping 500–2,500+ raw JSON tool schemas into the prompt—or relying on naive Top-K RAG that leaks sibling traps and cannot abstain on non-tool turns—it pairs:
 
-1. **`Lattice-Decide-10M v7` (`TLD2`)**: An **8.13M-parameter** (`6.35 MB` `Q8_0/Q4_0/F16`, or `4.43 MB` `v4` Selective-INT4) MICE Dual-Stream Differential-Gated Cross-Attention + ColBERT MaxSim + DeepSeek `mHC-2` permutation-equivariant decision model with its full 29,528-token WordPiece vocabulary embedded in one binary file.
+1. **`Lattice-Decide-10M v8` (`TLD2`)**: An **8.13M-parameter** (`6.35 MB` `Q8_0/Q4_0/F16`, distilled from `278M` `BAAI/bge-reranker-base`) MICE Dual-Stream Differential-Gated Cross-Attention + ColBERT MaxSim + DeepSeek `mHC-2` permutation-equivariant decision model with its full 29,528-token WordPiece vocabulary embedded in one binary file.
 2. **`ToolLattice` (`v0.0.8` core)**: A zero-dependency pure-Rust mathematical harness providing submodular Goldilocks working-set optimization, Horn-clause prerequisite chaining, KV-cache-stable wire projection, `MCP-Guard` + `ETDI` SHA-256 pinning, IFC taint tracking, and cryptographic human-in-the-loop approvals.
 
 > [!IMPORTANT]
@@ -78,7 +78,9 @@ Evaluated strictly **zero-shot** on the Plan 1 benchmark (`52` cases across `500
 | **`Lattice-Decide-10M v6.3` (Pure Rust)** | **`6.24 MB` / Pure Rust** | `82.0%` | `68.6%` | **`55.3%`** | `5.1%` | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | `14.44 ms` |
 | **`ToolLattice + v6.3` (`v4` 3-xattn Hybrid)** | **`6.24 MB` / Pure Rust** | **`98.9%`** | `83.3%` | `76.7%` | **`0.0%`** | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | `14.44 ms` |
 | **`Lattice-Decide-10M v7` (Pure Rust MICE)** | **`6.35 MB` / Pure Rust** | `79.1%` | `55.2%` | `50.0%` (`64.2%` Rec) | `7.7%` | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | **`7.35 ms`** |
-| **`ToolLattice + v7` (Sub-8ms Flagship)** | **`6.35 MB` / Pure Rust** | `97.4%` | `90.0%` | `74.2%` (`79.2%` Rec) | `5.1%` | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | **`7.35 ms`** |
+| **`ToolLattice + v7` (Sub-8ms Hybrid)** | **`6.35 MB` / Pure Rust** | `97.4%` | `90.0%` | `74.2%` (`79.2%` Rec) | `5.1%` | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | **`7.35 ms`** |
+| **`Lattice-Decide-10M v8` (Pure Rust KD)** | **`6.35 MB` / Pure Rust** | **`86.3%`** | **`80.0%`** | **`57.6%`** (`62.5%` Rec) | `7.7%` | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | **`7.96 ms`** |
+| **`ToolLattice + v8` (Flagship Default)** | **`6.35 MB` / Pure Rust** | **`98.9%`** | **`93.3%`** | **`76.2%`** (`79.2%` Rec) | **`0.0%`** | **`4/4 (100%)`** | **`8/8`** / **`0/12`** | **`7.96 ms`** |
 
 ### External 100%-Disjoint `ToolRet-250` Benchmark (`eval-toolret`, Rows `25,001+`, 0 Overlap With All Models)
 
@@ -87,28 +89,29 @@ Evaluated strictly **zero-shot** on the Plan 1 benchmark (`52` cases across `500
 | `v4` (`4.43 MB`, `max_c=18`) | `43.14%` | `41.73%` | `68.99%` | `53.16%` | `16.49 ms` |
 | `v6.2` (`6.24 MB`, `max_c=24`) | `62.53%` | `64.87%` | `83.21%` | **`73.63%`** | `19.47 ms` |
 | `v6.3` (`6.24 MB`, `max_c=24`) | `62.17%` | `67.00%` | **`84.22%`** | `72.94%` | `20.14 ms` |
-| **`v7`** (`6.35 MB`, MICE `2+1`, `max_c=24`) | **`63.18%`** | **`68.03%`** | `81.67%` | `71.91%` | **`16.49 ms`** |
+| `v7` (`6.35 MB`, MICE `2+1`, `max_c=24`) | **`63.18%`** | **`68.03%`** | `81.67%` | `71.91%` | **`16.49 ms`** |
+| **`v8`** (`6.35 MB`, MICE `2+1` + BGE-278M KD) | `62.77%` | `66.23%` | `82.74%` | `72.21%` | `18.86 ms` |
 
 ### Loop-1 Pure-Rust Bounded RSI (`eval-rsi-v4`, Unseen Org Jargon, 500 Tools)
 
 | Engine | Episode 0 (Cold) | Episode 1 (+1 Trace) | Episode 2 (+2 Traces) | Update Latency | JSON Restore | Pure Zero-Forgetting Gate (52 Plan 1 cases) |
 |---|---|---|---|---:|---|---|
 | **`v4` + `NeuralFastAdapter`** | Pure `0.0%` / Hyb `20.8%` | Pure **`91.7%`** / Hyb **`100.0%`** | Pure **`100.0%`** / Hyb **`100.0%`** | `34.2 µs` | Exact `100%` | `70.1% -> 69.4%` (`Abstain 4/4`) |
-| **`v6.2` + `NeuralFastAdapter`** | Pure `0.0%` / Hyb `18.8%` | Pure `82.9%` / Hyb `95.8%` | Pure `82.9%` / Hyb `95.8%` | `28.6 µs` | Exact `95.8%` | **`65.1% -> 65.1%` (`0.0%` drift, `Abstain 4/4`)** |
-| **`v6.3` + `NeuralFastAdapter`** | Pure `8.3%` / Hyb `22.9%` | Pure **`87.5%`** / Hyb `91.7%` | Pure `87.5%` / Hyb `91.7%` | `25.3 µs` | Exact `91.7%` | `68.1% -> 67.4%` (`Abstain 4/4`) |
+| **`v6.3` + `NeuralFastAdapter`** | Pure `8.3%` / Hyb `22.9%` | Pure `87.5%` / Hyb `91.7%` | Pure `87.5%` / Hyb `91.7%` | `25.3 µs` | Exact `91.7%` | `68.1% -> 67.4%` (`Abstain 4/4`) |
 | **`v7` + `NeuralFastAdapter`** | Pure `12.5%` / Hyb `12.5%` | Pure `78.8%` / Hyb `81.2%` | Pure `81.2%` / Hyb `81.2%` | **`20.8 µs`** | Exact `81.2%` | **`62.0% -> 62.0%` (`0.0%` drift, `Abstain 4/4`)** |
+| **`v8` + `NeuralFastAdapter`** | Pure `8.3%` / Hyb `20.8%` | Pure `87.5%` / Hyb `95.8%` | Pure `87.5%` / Hyb **`100.0%`** | `24.6 µs` | Exact **`100%`** | **`73.0% -> 72.3%` (`Abstain 4/4`)** |
 
 > [!NOTE]
-> PyTorch↔Rust quantized parity (`v4` `max_abs_diff = 0.001613`, `v7` `max_abs_diff = 0.002520`) and bit-exact `PrecomputedCandidate` cache parity (`max_abs_diff < 1e-5`) are verified continuously in `tool-lattice/tests/neural_parity.rs`.
+> PyTorch↔Rust quantized parity (`v4` `max_abs_diff = 0.001613`, `v7`/`v8` `max_abs_diff = 0.002520`) and bit-exact `PrecomputedCandidate` cache parity (`max_abs_diff < 1e-5`) are verified continuously in `tool-lattice/tests/neural_parity.rs`.
 
 ## Pretrained Checkpoints
 
-All Pareto-optimal `TLD2` binaries are published as assets on the [`v0.0.4` GitHub Release](https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.4):
+All Pareto-optimal `TLD2` binaries are published as assets on the [`v0.0.5` GitHub Release](https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.5):
 
 | Checkpoint | Format | Size | Best For | SHA-256 |
 |---|---|---:|---|---|
-| `lattice_decide_10m_v7_q8q4.tld` | `TLD2` `v7` MICE (`Q8_0/Q4_0/F16`, `max_c=24`) | `6.35 MB` | **Flagship (`v0.0.4`):** **`7.35 ms`** P50 (`2.0×` faster!), **`8/8`** MCPTox (`0/12` FP), **`4/4`** Abstain, **`63.18%`** Disjoint ToolRet F1, **`64.2%`** Pure OOD Rec, **`90.0%`** Hyb Para | `ec8a7e87f3f3816568ab07bdb5d38d5ee2cad6021859e0e6bc2122dd29f4e03c` |
-| `lattice_decide_10m_v63_q8q4.tld` | `TLD2` `v4` (`Q8_0/Q4_0/F16`, `max_c=24`) | `6.24 MB` | **Peak Pure OOD / ToolRet MRR:** **`55.3%`** Pure OOD, **`84.22%`** Disjoint ToolRet MRR, **`8/8`** MCPTox (`0/12` FP), `0.0%` Trap, `14.44 ms` P50 | `f2d18e868aa8b12a50b5a5e6cec02660e9813a4ec4d0447619f040f08b93bd98` |
+| `lattice_decide_10m_v8_q8q4.tld` | `TLD2` `v7` MICE + BGE-278M KD (`Q8_0/Q4_0/F16`, `max_c=24`) | `6.35 MB` | **Flagship (`v0.0.5`):** **`7.96 ms`** P50, **`57.6%`** Pure Hard-OOD, **`88.3%`** Hybrid Avg (`98.9%` Orig / `93.3%` Para / `0.0%` Trap), **`8/8`** MCPTox (`0/12` FP), **`4/4`** Abstain, **`100%`** Hybrid RSI | `503a1f11476487fb39a27eba9c855a5e7d89cecee54ebd0877ab2b215d2ee902` |
+| `lattice_decide_10m_v63_q8q4.tld` | `TLD2` `v4` (`Q8_0/Q4_0/F16`, `max_c=24`) | `6.24 MB` | **Peak ToolRet MRR (`v4` 3-xattn):** **`84.22%`** Disjoint ToolRet MRR, `55.3%` Pure OOD, **`8/8`** MCPTox (`0/12` FP), `14.44 ms` P50 | `f2d18e868aa8b12a50b5a5e6cec02660e9813a4ec4d0447619f040f08b93bd98` |
 | `lattice_decide_10m_v4_q4.tld` | `TLD2` `v4` (`Q4_0/F16`, `max_c=18`) | `4.43 MB` | **Ultra-Compact (`4.43 MB`):** `13.08 ms` P50, `93.3%` Para-10, `100%` Abstain, `100%` Ep2 RSI | `96de44c0f27128741ac5f377de1cc27ce4fb6f28132e5e5c725ac2097070a865` |
 
 ## Quickstart
@@ -126,8 +129,8 @@ git clone https://github.com/aswin402/next_tool_protocol.git
 cd next_tool_protocol
 
 mkdir -p model/checkpoints
-curl -L -o model/checkpoints/lattice_decide_10m_v7_q8q4.tld \
-  https://github.com/aswin402/next_tool_protocol/releases/download/v0.0.4/lattice_decide_10m_v7_q8q4.tld
+curl -L -o model/checkpoints/lattice_decide_10m_v8_q8q4.tld \
+  https://github.com/aswin402/next_tool_protocol/releases/download/v0.0.5/lattice_decide_10m_v8_q8q4.tld
 ```
 
 ### 2. Build the native Rust binary and verify benchmarks
@@ -138,17 +141,17 @@ RUSTFLAGS="-C target-cpu=native" cargo build --manifest-path tool-lattice/Cargo.
 
 # Run the full 52-case Plan 1 + 8-attack MCPTox + 12-clean-security benchmark 100% in pure Rust
 tool-lattice/target/release/tool-lattice eval-plan1-v4 \
-  model/checkpoints/lattice_decide_10m_v7_q8q4.tld \
+  model/checkpoints/lattice_decide_10m_v8_q8q4.tld \
   benchmarks/plan1/data/plan1_bundle.json
 
 # Run the external 100%-disjoint 250-task ToolRet benchmark in pure Rust
 tool-lattice/target/release/tool-lattice eval-toolret \
-  model/checkpoints/lattice_decide_10m_v7_q8q4.tld \
+  model/checkpoints/lattice_decide_10m_v8_q8q4.tld \
   benchmarks/plan1/data/toolret_disjoint_250.json
 
 # Benchmark Loop-1 Pure-Rust Bounded RSI (unseen org jargon + zero-forgetting gate)
 tool-lattice/target/release/tool-lattice eval-rsi-v4 \
-  model/checkpoints/lattice_decide_10m_v7_q8q4.tld
+  model/checkpoints/lattice_decide_10m_v8_q8q4.tld
 
 # Run the full 70-test Rust verification suite
 cargo test --manifest-path tool-lattice/Cargo.toml

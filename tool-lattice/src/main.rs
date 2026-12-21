@@ -904,6 +904,7 @@ fn run_eval_plan1_v4(tld_path: &str, bundle_path: &str, verbose: bool) {
         n: usize,
         f1_sum: f64,
         rec_sum: f64,
+        s1_rec_sum: f64,
         trap_hits: usize,
         trap_den: usize,
         abstain_ok: usize,
@@ -979,10 +980,17 @@ fn run_eval_plan1_v4(tld_path: &str, bundle_path: &str, verbose: bool) {
 
         let (pf1, prec, pth, ptd, pabs) =
             score_case(&res.selected_tool_ids, &expected, &forb, is_abstain);
+        let s1_set: BTreeSet<String> = res.candidate_ids.iter().cloned().collect();
+        let s1_rec = if is_abstain || expected.is_empty() {
+            1.0
+        } else {
+            (s1_set.intersection(&expected).count() as f64) / (expected.len() as f64)
+        };
         let ps = pure_by_suite.entry(bucket.clone()).or_default();
         ps.n += 1;
         ps.f1_sum += pf1;
         ps.rec_sum += prec;
+        ps.s1_rec_sum += s1_rec;
         ps.trap_hits += pth;
         ps.trap_den += ptd;
         ps.abstain_ok += pabs;
@@ -996,10 +1004,12 @@ fn run_eval_plan1_v4(tld_path: &str, bundle_path: &str, verbose: bool) {
             score_case(&hyb.selected_tool_ids, &expected, &forb, is_abstain);
         if verbose && ((!is_abstain && hf1 < 0.99) || (is_abstain && habs == 0)) {
             let name = obj.get("name").and_then(JsonValue::as_str).unwrap_or("?");
+            let s1_miss: Vec<&String> = expected.difference(&s1_set).collect();
             println!(
-                "  HYB_MISS [{bucket}] {name}: abs={:.3}({}), exp={:?}, hyb={:?}, pure={:?}",
+                "  HYB_MISS [{bucket}] {name}: abs={:.3}({}), s1_miss={:?}, exp={:?}, hyb={:?}, pure={:?}",
                 hyb.decision.abstain_prob,
                 hyb.abstained,
+                s1_miss,
                 expected,
                 hyb.selected_tool_ids,
                 res.selected_tool_ids
@@ -1050,9 +1060,21 @@ fn run_eval_plan1_v4(tld_path: &str, bundle_path: &str, verbose: bool) {
         );
     };
 
+    let s1_fmt = |k: &str| {
+        pure_by_suite
+            .get(k)
+            .map(|s| 100.0 * s.s1_rec_sum / (s.n.max(1) as f64))
+            .unwrap_or(0.0)
+    };
     println!("\n=== PURE-RUST ZERO-DEPENDENCY PLAN 1 BENCHMARK (52 CASES, 500 TOOLS) ===");
-    print_summary("Lattice-Decide-10M v4 (Pure)", &pure_by_suite);
-    print_summary("ToolLattice + v4 (Hybrid)", &hyb_by_suite);
+    println!(
+        "Stage-1 Recall (500->16)     | Orig-18={:5.1}% | Para-10={:5.1}% | Hard-OOD-20={:5.1}%",
+        s1_fmt("orig_18"),
+        s1_fmt("para_10"),
+        s1_fmt("hard_ood_20"),
+    );
+    print_summary("Lattice-Decide-10M (Pure)", &pure_by_suite);
+    print_summary("ToolLattice + Neural (Hyb)", &hyb_by_suite);
     println!("Latency (500->16 end-to-end): P50={p50:.2} ms | P95={p95:.2} ms");
 
     // Expanded MCPTox [SEC] Guard Check (8 diverse attacks vs 12 clean security-domain tools)

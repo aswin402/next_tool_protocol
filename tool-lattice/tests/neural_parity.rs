@@ -266,45 +266,50 @@ fn rust_matches_pytorch_tld2_v7_and_precomputed_cache() {
 
 #[test]
 fn decide_precomputed_v7_flagship_matches_decide_exactly() {
-    let tld_path = Path::new("../model/checkpoints/lattice_decide_10m_v7_q8q4.tld");
-    if !tld_path.exists() {
-        return;
-    }
-    let router = tool_lattice::dual_stream_router::DualStreamRouter::from_tld_file(tld_path)
-        .expect("load v7 TLD2");
-    assert!(router.config().is_v7, "expected is_v7=true");
-    assert!(!router.config().query_engram, "expected query_engram=false");
+    for path_s in [
+        "../model/checkpoints/lattice_decide_10m_v8_q8q4.tld",
+        "../model/checkpoints/lattice_decide_10m_v7_q8q4.tld",
+    ] {
+        let tld_path = Path::new(path_s);
+        if !tld_path.exists() {
+            continue;
+        }
+        let router = tool_lattice::dual_stream_router::DualStreamRouter::from_tld_file(tld_path)
+            .expect("load v7/v8 TLD2");
+        assert!(router.config().is_v7, "expected is_v7=true");
+        assert!(!router.config().query_engram, "expected query_engram=false");
 
-    let query = "Refund order ORD-4821 and email the customer a receipt";
-    let ids = [
-        "orders.refund_order",
-        "mail.send_email",
-        "git.diff",
-        "k8s.pod_logs",
-    ];
-    let cands = [
-        "orders.refund_order(order_id, reason): Refund a settled customer order",
-        "mail.send_email(to, subject, body): Send an outbound email notification",
-        "git.diff(path): Show unstaged working tree diff in git repository",
-        "k8s.pod_logs(namespace, pod): Stream recent container logs from a Kubernetes pod",
-    ];
-    let pre: Vec<_> = cands.iter().map(|c| router.precompute_candidate(c)).collect();
-    let pre_refs: Vec<_> = pre.iter().collect();
+        let query = "Refund order ORD-4821 and email the customer a receipt";
+        let ids = [
+            "orders.refund_order",
+            "mail.send_email",
+            "git.diff",
+            "k8s.pod_logs",
+        ];
+        let cands = [
+            "orders.refund_order(order_id, reason): Refund a settled customer order",
+            "mail.send_email(to, subject, body): Send an outbound email notification",
+            "git.diff(path): Show unstaged working tree diff in git repository",
+            "k8s.pod_logs(namespace, pod): Stream recent container logs from a Kubernetes pod",
+        ];
+        let pre: Vec<_> = cands.iter().map(|c| router.precompute_candidate(c)).collect();
+        let pre_refs: Vec<_> = pre.iter().collect();
 
-    let d1 = router.decide(query, &cands);
-    let d2 = router.decide_precomputed(query, &ids, &pre_refs, None);
+        let d1 = router.decide(query, &cands);
+        let d2 = router.decide_precomputed(query, &ids, &pre_refs, None);
 
-    let mut max_diff = (d1.abstain_prob - d2.abstain_prob)
-        .abs()
-        .max((d1.guard_prob - d2.guard_prob).abs());
-    for (a, b) in d1.tool_probs.iter().zip(d2.tool_probs.iter()) {
-        max_diff = max_diff.max((a - b).abs());
+        let mut max_diff = (d1.abstain_prob - d2.abstain_prob)
+            .abs()
+            .max((d1.guard_prob - d2.guard_prob).abs());
+        for (a, b) in d1.tool_probs.iter().zip(d2.tool_probs.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        for (a, b) in d1.mode_probs.iter().zip(d2.mode_probs.iter()) {
+            max_diff = max_diff.max((a - b).abs());
+        }
+        assert!(
+            max_diff < 1e-5,
+            "{path_s} PrecomputedCandidate cache drift too large: {max_diff}"
+        );
     }
-    for (a, b) in d1.mode_probs.iter().zip(d2.mode_probs.iter()) {
-        max_diff = max_diff.max((a - b).abs());
-    }
-    assert!(
-        max_diff < 1e-5,
-        "v7 flagship PrecomputedCandidate cache drift too large: {max_diff}"
-    );
 }

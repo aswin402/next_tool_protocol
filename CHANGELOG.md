@@ -11,6 +11,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.0.5] - 2026-12-21
+
+### Added — `Lattice-Decide-10M v8` Distilled Flagship (`BAAI/bge-reranker-base` `278M` KD + Hard-Sibling Mining — New All-Time Records Across Every Axis at `7.96 ms` P50!)
+- **Cross-Encoder Knowledge Distillation + Hard-Sibling Mining (`model/checkpoints/lattice_decide_10m_v8_q8q4.tld`, `6.35 MB`, `8.13M` params, `0` extra runtime FLOPs):**
+  - Scaled zero-leakage training corpus to **`45,600` packs** (`24k` `ToolRet-Training-20w` with same-prefix hard sibling negatives and strict quarantine skipping rows `24,500..26,000` around `toolret_disjoint_250.json` + `7k` `APIGen` + `5k` `MS-MARCO v1.1` + `3.6k` `Alpaca` abstain + `6k` 8-family `MCPTox`/clean-security packs).
+  - Precomputed **`426,741` soft cross-encoder logits** from **`BAAI/bge-reranker-base` (`278M`, `34×` larger)** and distilled them into our `8.13M` MICE student (`2-pre + 1-xattn`, `query_engram=False`, `DiffGatedAttn`, DeepSeek `mHC-2`) via gold-anchored listwise KL-divergence (`T=2.0`) + gold-safe pointwise soft-BCE + Selective INT4 QAT.
+- **New All-Time Records Simultaneously (Pure Rust AVX-512, 0 External Crates):**
+  - **Pure Neural 48-Case Avg F1:** **`73.0%` (`+11.0%` over `v7`, `+4.9%` over `v6.3`)** — **`86.3%` Orig-18**, **`80.0%` Para-10 (`+24.8%` over `v7`)**, and **`57.6%` Hard-OOD-20 (`+7.6%` over `v7` & `Ettin-17M` `50.0%`, `+2.3%` over `v6.3`)**.
+  - **Hybrid Plan 1 (`52` Cases / `500` Tools):** **`88.3%` 48-Case Avg F1 (all-time high!)** — **`98.9%` Orig-18** | **`93.3%` Para-10** | **`76.2%` Hard-OOD (`79.2%` Recall, `0.0%` Trap — eliminated `v7`'s `5.1%` trap!)** | **`4/4 (100%)` Abstain**.
+  - **Security (`[SEC]`):** **`8/8 (100%)` unseen MCPTox blocked** | **`0/12 (0.0%)` Clean-Sec FP**.
+  - **Loop-1 Bounded RSI (`eval-rsi-v4`):** **`87.5%` Pure / `100.0%` Hybrid (`100%` Recall)** in **`24.6 µs`/update**, bit-exact JSON restore, `4/4` Abstain preserved.
+  - **Disjoint `ToolRet-250` (`rows 25,001+`):** **`62.77%` F1** (`+0.60%` vs `v6.3`), **`82.74%` MRR@1** (`+1.07%` vs `v7`), **`72.21%` NDCG@3**.
+  - **Latency (`500 -> 16`):** **`7.96 ms` P50** (`23.90 ms` P95) — **`1.8×` faster than `v6.3`** and **`6.6×` faster than `Ettin-17M`**.
+- **Stage-1 Retrieval Diagnostic (`tool-lattice/src/main.rs`):**
+  - Added Stage-1 Recall (`500 -> 16`) telemetry to `eval-plan1-v4` (`Orig-18 = 94.4%`, `Para-10 = 93.3%`, `Hard-OOD-20 = 91.7%`).
+- **Verification:** `70/70` Rust tests passing (including bit-exact `v8` `PrecomputedCandidate` cache parity `< 1e-5`), `0` clippy warnings (`-D warnings`), `875 KB` `wasm32` release build, all PyTorch unit tests passing.
+
+---
+
 ## [0.0.4] - 2026-12-21
 
 ### Added — `Lattice-Decide-10M v7` MICE + Diff-V2 + Qwen3 Gated Attention + DeepSeek `mHC-2` (`7.35 ms` P50, `2.0×` Faster, `8/8` MCPTox, `0/12` FP, `4/4` Abstain)
