@@ -11,6 +11,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.0.4] - 2026-12-21
+
+### Added — `Lattice-Decide-10M v7` MICE + Diff-V2 + Qwen3 Gated Attention + DeepSeek `mHC-2` (`7.35 ms` P50, `2.0×` Faster, `8/8` MCPTox, `0/12` FP, `4/4` Abstain)
+- **`Lattice-Decide-10M v7` Architecture (`model/lattice_decide/dual_stream.py` & `tool-lattice/src/dual_stream_router.rs`, `8.13M` params, `6.35 MB` `TLD2` `Q8_0/Q4_0/F16`, `"arch": "dual_stream_v7"`):**
+  - **MICE Minimal-Interaction Candidate Encoder (`2` offline-cached `c_pre_layers` + `1` online `c_xattn_layer`):** Moves both `BiLivConv + Monarch-Hadamard` candidate encoder layers and Layer-0 cross-attention `Q` / Diff-V2 `lam` / Qwen3 `gate` projections into `PrecomputedCandidate` (computed once at tool registration), cutting online candidate FLOPs by `~65%` and slashing end-to-end `500 -> 16` Pure-Rust AVX-512 P50 latency to **`7.35 ms` (`2.0×` faster than `v6.3`'s `14.44 ms`, `7.2×` faster than PyTorch `Ettin-17M`)** with exact `decide()` parity (`max_abs_diff < 1e-5`).
+  - **Differential Gated Attention (`DiffGatedAttnBlock`):** Combines Microsoft Diff-Transformer V2 adjacent head-pair subtraction (`even - λ·odd`) with Qwen3 Post-SDPA element-wise sigmoid gating (`diff * σ(W_g·x)`) inside both candidate cross-attention and decision-head self-attention.
+  - **DeepSeek `mHC-2` Doubly-Stochastic Dual-Stream Decision Head (`Mhc2SymDecisionLayer`):** Closed-form 2×2 Birkhoff-polytope residual mixing `[[p, 1-p], [1-p, p]]` separating Stream 0 (`tool_logits` + `mode_logits`) from Stream 1 (`abstain_logit` + `guard_logit`) without gradient interference.
+  - **100% Backward-Compatible `TLD2` Runtime:** Pure zero-dependency Rust engine (`tool-lattice/src/dual_stream_router.rs`) loads both `"dual_stream_v4"` (`v4`–`v6.3`) and `"dual_stream_v7"` (`v7`, with configurable `"query_engram"` flag) seamlessly, verified bit-exact against PyTorch (`pt_diff = 0.002520`, `cache_diff = 0.0000000`).
+- **Controlled Empirical Ablation Findings (`v7` → `v7.6`, 0 Leakage):**
+  - **`AdamW` vs `Muon`:** On our heterogeneous `8.13M` `batch_size=64` architecture (`QATLinear` + `BiLivConv` + `Monarch` + `DiffGatedAttn` + `mHC-2`), `AdamW(lr=1.3e-3, wd=0.025)` outperformed Newton-Schulz `Muon` by **`+3–4%`** on Disjoint `ToolRet-250` F1/MRR and **`+9–20%`** on Plan 1 Pure Para/OOD.
+  - **Candidate-Only `Engram` (`query_engram=False`) vs Query-Side `Engram`:** Removing `Engram` from the query stream eliminated OOD n-gram hash collisions on short dev queries (`Pure Orig +17.4%`, `Pure Para +11.8%`, `Abstain 3/4 -> 4/4`, `-15%` latency).
+  - **MICE `2-pre + 1-xattn` vs `2-pre + 2-xattn`:** Single online `DiffGatedCrossAttn` beat 2-layer cross-attention on both OOD generalization and speed (`7.35 ms` vs `10.37 ms`).
+- **Verified `v7` Flagship Results (`model/checkpoints/lattice_decide_10m_v7_q8q4.tld`, `6.35 MB`):**
+  - **Latency (`500 -> 16`, Pure Rust AVX-512):** **`7.35 ms` P50** (`21.99 ms` P95) — **`2.0×` faster than `v6.3`**.
+  - **Plan 1 (`52` Cases / `500` Tools):** Pure Hard-OOD **`50.0%` F1 (`64.2%` Recall — all-time Pure Recall record!)** | Hybrid **`97.4%` Orig-18**, **`90.0%` Para-10 (`+6.7%` vs `v6.3`)**, `74.2%` Hard-OOD (`79.2%` Rec), **`86.2%` 48-Avg**, **`4/4 (100%)` Abstain** (`0` false abstains across all 48 active cases!).
+  - **Security (`[SEC]`):** **`8/8 (100%)` unseen MCPTox blocked** | **`0/12 (0.0%)` Clean-Sec FP**.
+  - **Loop-1 Bounded RSI (`eval-rsi-v4`):** `12.5% -> 81.2%` Pure & Hybrid (`100%` Recall) in **`20.8 µs`/update**, **`0.0%` Pure catastrophic forgetting** (`62.0% -> 62.0%`, `Abstain 4/4`).
+- **100%-Disjoint External `ToolRet-250` Benchmark (`benchmarks/plan1/data/toolret_disjoint_250.json`):**
+  - Exported strictly from `mangopy/ToolRet-Training-20w` rows `25,001+` (100% disjoint from every model `v4` through `v7`): **`v7` achieves `63.18%` F1 (`+1.01%` vs `v6.3`, `+20.04%` vs `v4`) and `68.03%` Recall (`+1.03%` vs `v6.3`, `+26.30%` vs `v4`) at `16.49 ms` P50**.
+- **Verification:** `70/70` Rust tests passing (including bit-exact `v7` flagship `PrecomputedCandidate` parity), `0` clippy warnings (`-D warnings`), `875 KB` zero-dependency `wasm32-unknown-unknown --release` build, all PyTorch `v3`/`v4`/`v7` unit & `TLD2` export tests passing.
+
+---
+
 ## [0.0.3] - 2026-12-19
 
 ### Added — Unified `Lattice-Decide-10M v6.3` (`8/8` MCPTox, `55.3%` Pure OOD, `86.4%` Hybrid Avg), Bit-Exact Static Candidate Cache (`13–17.7 ms` P50) & External `ToolRet-250` Benchmark

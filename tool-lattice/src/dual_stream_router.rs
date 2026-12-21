@@ -26,6 +26,8 @@ use crate::types::JsonValue;
 
 #[derive(Debug, Clone)]
 pub struct DualStreamConfig {
+    pub is_v7: bool,
+    pub query_engram: bool,
     pub vocab_size: usize,
     pub emb_factor_dim: usize,
     pub d_model: usize,
@@ -33,6 +35,8 @@ pub struct DualStreamConfig {
     pub engram_dim: usize,
     pub q_layers: usize,
     pub c_layers: usize,
+    pub c_pre_layers: usize,
+    pub c_xattn_layers: usize,
     pub dh_layers: usize,
     pub conv_kernel_size: usize,
     pub num_q_heads: usize,
@@ -51,6 +55,13 @@ struct BiLivConvWeights {
     out_proj: DenseMatrix,
 }
 
+struct DiffGateWeights {
+    lam_w: DenseMatrix,
+    lam_b: Vec<f32>,
+    gate_w: DenseMatrix,
+    gate_b: Vec<f32>,
+}
+
 struct CrossAttnWeights {
     q_proj: DenseMatrix,
     k_proj: DenseMatrix,
@@ -58,6 +69,7 @@ struct CrossAttnWeights {
     o_proj: DenseMatrix,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
+    diff_gate: Option<DiffGateWeights>,
 }
 
 struct QueryLayerWeights {
@@ -77,6 +89,23 @@ struct CandLayerWeights {
     ch: MonarchWeights,
 }
 
+struct CandCrossOnlyWeights {
+    norm_x: Vec<f32>,
+    norm_q: Vec<f32>,
+    xattn: CrossAttnWeights,
+    norm_ch: Vec<f32>,
+    ch: MonarchWeights,
+}
+
+struct Mhc2Weights {
+    attn_pre: [f32; 2],
+    attn_res: f32,
+    attn_post: [f32; 2],
+    ffn_pre: [f32; 2],
+    ffn_res: f32,
+    ffn_post: [f32; 2],
+}
+
 struct SymDecisionLayerWeights {
     norm1: Vec<f32>,
     attn: CrossAttnWeights,
@@ -84,12 +113,13 @@ struct SymDecisionLayerWeights {
     w_gate: DenseMatrix,
     w_up: DenseMatrix,
     w_down: DenseMatrix,
+    mhc: Option<Mhc2Weights>,
 }
 
 /// Query-independent precomputed candidate state cached once at tool registration time.
-/// Eliminates ~45% of candidate FLOPs per query (tokenization, `tok_emb`, `tok_proj`,
-/// `engram_table/proj/gate`, `c_layers[0].conv`, and `c_layers[0].xattn.q_proj`) with
-/// bit-exact numerical parity (`max_abs_diff = 0.0`).
+/// - `v4/v6`: caches tokenization, `tok_emb`, `tok_proj`, `Engram`, `c_layers[0].conv`, and `q0_normed`.
+/// - `v7` (MICE): caches tokenization, `tok_emb`, `tok_proj`, `Engram`, ALL `c_pre_layers`,
+///   AND `c_xattn_layers[0]`'s `q0_normed`, `lam0`, and `gate0` (~65% online FLOP reduction!).
 #[derive(Debug, Clone)]
 pub struct PrecomputedCandidate {
     pub c_ids: Vec<u32>,
@@ -97,9 +127,11 @@ pub struct PrecomputedCandidate {
     pub c_raw_norm: Vec<f32>,
     pub cx_post_conv0: Vec<f32>,
     pub q0_normed: Vec<f32>,
+    pub lam0: Vec<f32>,
+    pub gate0: Vec<f32>,
 }
 
-/// Pure-Rust zero-dependency `Lattice-Decide-10M v4` (`TLD2`) router + Potion-128 embedder.
+/// Pure-Rust zero-dependency `Lattice-Decide-10M v4/v6/v7` (`TLD2`) router + Potion-128 embedder.
 pub struct DualStreamRouter {
     cfg: DualStreamConfig,
     tokenizer: WordPieceTokenizer,
@@ -112,6 +144,8 @@ pub struct DualStreamRouter {
     engram_gate_b: Vec<f32>,
     q_layers: Vec<QueryLayerWeights>,
     c_layers: Vec<CandLayerWeights>,
+    c_pre_layers: Vec<QueryLayerWeights>,
+    c_xattn_layers: Vec<CandCrossOnlyWeights>,
     q_final_norm: Vec<f32>,
     c_final_norm: Vec<f32>,
     q_pool_w: DenseMatrix,
@@ -127,6 +161,7 @@ pub struct DualStreamRouter {
     sec_token: Vec<f32>,
     dh_layers: Vec<SymDecisionLayerWeights>,
     dh_norm: Vec<f32>,
+    dh_norm_1: Option<Vec<f32>>,
     q_score_proj: DenseMatrix,
     t_score_proj: DenseMatrix,
     tool_mlp_0_w: DenseMatrix,
@@ -184,7 +219,20 @@ fn project_q_normed(
     q
 }
 
-/// No-RoPE GQA cross-attention with pre-projected normed Q, K, and V.
+/// Computes sigmoid(lam_proj(x)) and sigmoid(gate_proj(x)) for `DiffGatedAttnBlock`.
+fn project_diff_gate(x: &[f32], seq_len: usize, dg: &DiffGateWeights) -> (Vec<f32>, Vec<f32>) {
+    let mut lam = dg.lam_w.matmul_seq(x, seq_len, Some(&dg.lam_b));
+    for v in &mut lam {
+        *v = sigmoid(*v);
+    }
+    let mut gate = dg.gate_w.matmul_seq(x, seq_len, Some(&dg.gate_b));
+    for v in &mut gate {
+        *v = sigmoid(*v);
+    }
+    (lam, gate)
+}
+
+/// No-RoPE GQA cross-attention with pre-projected normed Q, K, V and optional Diff-V2 + Qwen3 Gate.
 #[allow(clippy::too_many_arguments)]
 fn apply_cross_attn_with_pre_q(
     q: &[f32],
@@ -196,6 +244,7 @@ fn apply_cross_attn_with_pre_q(
     num_q_heads: usize,
     num_kv_heads: usize,
     w: &CrossAttnWeights,
+    pre_diff_gate: Option<(&[f32], &[f32])>,
 ) -> Vec<f32> {
     let head_dim = d / num_q_heads;
     let kv_dim = num_kv_heads * head_dim;
@@ -237,6 +286,27 @@ fn apply_cross_attn_with_pre_q(
             }
         }
     }
+    if let Some((lam, gate)) = pre_diff_gate {
+        let mut diff = vec![0.0f32; lc * d];
+        for t in 0..lc {
+            let lrow = &lam[t * num_q_heads..(t + 1) * num_q_heads];
+            for p in 0..(num_q_heads / 2) {
+                let h0 = 2 * p;
+                let h1 = h0 + 1;
+                let l0 = lrow[h0];
+                let l1 = lrow[h1];
+                let off0 = t * d + h0 * head_dim;
+                let off1 = t * d + h1 * head_dim;
+                for i in 0..head_dim {
+                    let e = ctx[off0 + i];
+                    let o = ctx[off1 + i];
+                    diff[off0 + i] = (e - l0 * o) * gate[off0 + i];
+                    diff[off1 + i] = (o - l1 * e) * gate[off1 + i];
+                }
+            }
+        }
+        return w.o_proj.matmul_seq(&diff, lc, None);
+    }
     w.o_proj.matmul_seq(&ctx, lc, None)
 }
 
@@ -254,7 +324,22 @@ fn apply_cross_attn_with_kv(
     w: &CrossAttnWeights,
 ) -> Vec<f32> {
     let q = project_q_normed(c, lc, d, num_q_heads, w);
-    apply_cross_attn_with_pre_q(&q, lc, k_normed, v_mat, lq, d, num_q_heads, num_kv_heads, w)
+    let dg_owned = w.diff_gate.as_ref().map(|dg| project_diff_gate(c, lc, dg));
+    let dg_ref = dg_owned
+        .as_ref()
+        .map(|(l, g)| (l.as_slice(), g.as_slice()));
+    apply_cross_attn_with_pre_q(
+        &q,
+        lc,
+        k_normed,
+        v_mat,
+        lq,
+        d,
+        num_q_heads,
+        num_kv_heads,
+        w,
+        dg_ref,
+    )
 }
 
 fn project_kv_normed(
@@ -428,7 +513,18 @@ fn load_xattn(
     tensors: &HashMap<String, TensorMeta>,
     payload: &[u8],
     prefix: &str,
+    with_diff_gate: bool,
 ) -> Result<CrossAttnWeights> {
+    let diff_gate = if with_diff_gate {
+        Some(DiffGateWeights {
+            lam_w: load_dense(tensors, payload, &format!("{prefix}.lam_proj.weight"))?,
+            lam_b: load_vec(tensors, payload, &format!("{prefix}.lam_proj.bias"))?,
+            gate_w: load_dense(tensors, payload, &format!("{prefix}.gate_proj.weight"))?,
+            gate_b: load_vec(tensors, payload, &format!("{prefix}.gate_proj.bias"))?,
+        })
+    } else {
+        None
+    };
     Ok(CrossAttnWeights {
         q_proj: load_dense(tensors, payload, &format!("{prefix}.q_proj.weight"))?,
         k_proj: load_dense(tensors, payload, &format!("{prefix}.k_proj.weight"))?,
@@ -436,6 +532,7 @@ fn load_xattn(
         o_proj: load_dense(tensors, payload, &format!("{prefix}.o_proj.weight"))?,
         q_norm: load_vec(tensors, payload, &format!("{prefix}.q_norm.weight"))?,
         k_norm: load_vec(tensors, payload, &format!("{prefix}.k_norm.weight"))?,
+        diff_gate,
     })
 }
 
@@ -476,14 +573,28 @@ impl DualStreamRouter {
                 message: "TLD2 header missing config".into(),
             })?;
 
+        let arch = cfg_obj
+            .get("arch")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("dual_stream_v4");
+        let is_v7 = arch == "dual_stream_v7";
+        let query_engram = cfg_obj
+            .get("query_engram")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(is_v7);
+
         let cfg = DualStreamConfig {
+            is_v7,
+            query_engram,
             vocab_size: json_usize(cfg_obj, "vocab_size", 29532),
             emb_factor_dim: json_usize(cfg_obj, "emb_factor_dim", 128),
             d_model: json_usize(cfg_obj, "d_model", 256),
             engram_buckets: json_usize(cfg_obj, "engram_buckets", 16384),
             engram_dim: json_usize(cfg_obj, "engram_dim", 64),
             q_layers: json_usize(cfg_obj, "q_layers", 2),
-            c_layers: json_usize(cfg_obj, "c_layers", 3),
+            c_layers: json_usize(cfg_obj, "c_layers", if is_v7 { 0 } else { 3 }),
+            c_pre_layers: json_usize(cfg_obj, "c_pre_layers", if is_v7 { 2 } else { 0 }),
+            c_xattn_layers: json_usize(cfg_obj, "c_xattn_layers", if is_v7 { 1 } else { 0 }),
             dh_layers: json_usize(cfg_obj, "dh_layers", 2),
             conv_kernel_size: json_usize(cfg_obj, "conv_kernel_size", 5),
             num_q_heads: json_usize(cfg_obj, "num_q_heads", 8),
@@ -558,7 +669,30 @@ impl DualStreamRouter {
                 conv: load_conv(&tensors, payload, &format!("{p}.conv"), cfg.conv_kernel_size)?,
                 norm_x: load_vec(&tensors, payload, &format!("{p}.norm_x.weight"))?,
                 norm_q: load_vec(&tensors, payload, &format!("{p}.norm_q.weight"))?,
-                xattn: load_xattn(&tensors, payload, &format!("{p}.xattn"))?,
+                xattn: load_xattn(&tensors, payload, &format!("{p}.xattn"), false)?,
+                norm_ch: load_vec(&tensors, payload, &format!("{p}.norm_ch.weight"))?,
+                ch: load_monarch(&tensors, payload, &format!("{p}.ch"), cfg.monarch_blocks, block_dim)?,
+            });
+        }
+
+        let mut c_pre_layers = Vec::with_capacity(cfg.c_pre_layers);
+        for i in 0..cfg.c_pre_layers {
+            let p = format!("c_pre_layers.{i}");
+            c_pre_layers.push(QueryLayerWeights {
+                norm1: load_vec(&tensors, payload, &format!("{p}.norm1.weight"))?,
+                conv: load_conv(&tensors, payload, &format!("{p}.conv"), cfg.conv_kernel_size)?,
+                norm2: load_vec(&tensors, payload, &format!("{p}.norm2.weight"))?,
+                ch: load_monarch(&tensors, payload, &format!("{p}.ch"), cfg.monarch_blocks, block_dim)?,
+            });
+        }
+
+        let mut c_xattn_layers = Vec::with_capacity(cfg.c_xattn_layers);
+        for i in 0..cfg.c_xattn_layers {
+            let p = format!("c_xattn_layers.{i}");
+            c_xattn_layers.push(CandCrossOnlyWeights {
+                norm_x: load_vec(&tensors, payload, &format!("{p}.norm_x.weight"))?,
+                norm_q: load_vec(&tensors, payload, &format!("{p}.norm_q.weight"))?,
+                xattn: load_xattn(&tensors, payload, &format!("{p}.xattn"), true)?,
                 norm_ch: load_vec(&tensors, payload, &format!("{p}.norm_ch.weight"))?,
                 ch: load_monarch(&tensors, payload, &format!("{p}.ch"), cfg.monarch_blocks, block_dim)?,
             });
@@ -567,15 +701,43 @@ impl DualStreamRouter {
         let mut dh_layers = Vec::with_capacity(cfg.dh_layers);
         for i in 0..cfg.dh_layers {
             let p = format!("dh_layers.{i}");
+            let mhc = if cfg.is_v7 {
+                let ap = load_vec(&tensors, payload, &format!("{p}.mhc_attn_pre"))?;
+                let ar = load_vec(&tensors, payload, &format!("{p}.mhc_attn_res"))?;
+                let ao = load_vec(&tensors, payload, &format!("{p}.mhc_attn_post"))?;
+                let fp = load_vec(&tensors, payload, &format!("{p}.mhc_ffn_pre"))?;
+                let fr = load_vec(&tensors, payload, &format!("{p}.mhc_ffn_res"))?;
+                let fo = load_vec(&tensors, payload, &format!("{p}.mhc_ffn_post"))?;
+                Some(Mhc2Weights {
+                    attn_pre: [ap[0], ap[1]],
+                    attn_res: ar[0],
+                    attn_post: [ao[0], ao[1]],
+                    ffn_pre: [fp[0], fp[1]],
+                    ffn_res: fr[0],
+                    ffn_post: [fo[0], fo[1]],
+                })
+            } else {
+                None
+            };
             dh_layers.push(SymDecisionLayerWeights {
                 norm1: load_vec(&tensors, payload, &format!("{p}.norm1.weight"))?,
-                attn: load_xattn(&tensors, payload, &format!("{p}.attn"))?,
+                attn: load_xattn(&tensors, payload, &format!("{p}.attn"), cfg.is_v7)?,
                 norm2: load_vec(&tensors, payload, &format!("{p}.norm2.weight"))?,
                 w_gate: load_dense(&tensors, payload, &format!("{p}.w_gate.weight"))?,
                 w_up: load_dense(&tensors, payload, &format!("{p}.w_up.weight"))?,
                 w_down: load_dense(&tensors, payload, &format!("{p}.w_down.weight"))?,
+                mhc,
             });
         }
+
+        let (dh_norm, dh_norm_1) = if cfg.is_v7 {
+            (
+                load_vec(&tensors, payload, "dh_norm_0.weight")?,
+                Some(load_vec(&tensors, payload, "dh_norm_1.weight")?),
+            )
+        } else {
+            (load_vec(&tensors, payload, "dh_norm.weight")?, None)
+        };
 
         let log_temp = load_vec(&tensors, payload, "log_temp")?.first().copied().unwrap_or(0.0);
 
@@ -591,6 +753,8 @@ impl DualStreamRouter {
             engram_gate_b: load_vec(&tensors, payload, "engram_gate.bias")?,
             q_layers,
             c_layers,
+            c_pre_layers,
+            c_xattn_layers,
             q_final_norm: load_vec(&tensors, payload, "q_final_norm.weight")?,
             c_final_norm: load_vec(&tensors, payload, "c_final_norm.weight")?,
             q_pool_w: load_dense(&tensors, payload, "q_pool_w.weight")?,
@@ -605,7 +769,8 @@ impl DualStreamRouter {
             abs_token: load_vec(&tensors, payload, "abs_token")?,
             sec_token: load_vec(&tensors, payload, "sec_token")?,
             dh_layers,
-            dh_norm: load_vec(&tensors, payload, "dh_norm.weight")?,
+            dh_norm,
+            dh_norm_1,
             q_score_proj: load_dense(&tensors, payload, "q_score_proj.weight")?,
             t_score_proj: load_dense(&tensors, payload, "t_score_proj.weight")?,
             tool_mlp_0_w: load_dense(&tensors, payload, "tool_mlp.0.weight")?,
@@ -647,39 +812,15 @@ impl DualStreamRouter {
         mean_norm_vec(&raw, ids.len(), r)
     }
 
-    /// Precomputes all query-independent candidate tensors ONCE per registered tool:
-    /// WordPiece tokens, Stage-1 Potion-128 embedding, ColBERT `c_raw_norm`, `tok_proj`,
-    /// DeepSeek `Engram` gated memory, `c_layers[0].conv`, and `c_layers[0].xattn.q_proj`.
-    pub fn precompute_candidate(&self, text: &str) -> PrecomputedCandidate {
-        let mut c_ids = self
-            .tokenizer
-            .encode(text, self.cfg.max_c_tokens, self.cfg.tool_marker_id);
-        if c_ids.is_empty() {
-            c_ids.push(100);
-        }
-        let lc = c_ids.len().max(1);
-        let r = self.cfg.emb_factor_dim;
+    /// Applies 0-FLOP DeepSeek Engram bigram/trigram lookup + gated residual to a token sequence.
+    fn apply_engram_seq(&self, x: &mut [f32], ids: &[u32]) {
+        let len = ids.len().max(1);
         let d = self.cfg.d_model;
         let ed = self.cfg.engram_dim;
         let buckets = self.cfg.engram_buckets as u64;
-
-        let mut c_raw = vec![0.0f32; lc * r];
-        for (i, &id) in c_ids.iter().enumerate() {
-            self.tok_emb
-                .decode_row_into(id as usize, &mut c_raw[i * r..(i + 1) * r]);
-        }
-        let stage1_embed = mean_norm_vec(&c_raw, lc, r);
-        let c_raw_norm = l2_normalize_rows(&c_raw, lc, r);
-
-        let c_proj = self.tok_proj.matmul_seq(&c_raw, lc, None);
-        let mut cx = zc_rms_norm_seq(&c_proj, lc, d, &self.emb_norm);
-
-        let canon: Vec<u32> = c_ids
-            .iter()
-            .map(|&id| self.tokenizer.canonical_id(id))
-            .collect();
-        let mut eng_raw = vec![0.0f32; lc * (2 * ed)];
-        for t in 0..lc {
+        let canon: Vec<u32> = ids.iter().map(|&id| self.tokenizer.canonical_id(id)).collect();
+        let mut eng_raw = vec![0.0f32; len * (2 * ed)];
+        for t in 0..len {
             let c0 = canon[t];
             let c1 = if t >= 1 { canon[t - 1] } else { 0 };
             let c2 = if t >= 2 { canon[t - 2] } else { 0 };
@@ -691,29 +832,84 @@ impl DualStreamRouter {
             self.engram_table
                 .decode_row_into(tri, &mut eng_raw[base + ed..base + 2 * ed]);
         }
-        let ev = self.engram_proj.matmul_seq(&eng_raw, lc, None);
-        let mut gate_in = vec![0.0f32; lc * 2 * d];
-        for t in 0..lc {
-            gate_in[t * 2 * d..t * 2 * d + d].copy_from_slice(&cx[t * d..(t + 1) * d]);
+        let ev = self.engram_proj.matmul_seq(&eng_raw, len, None);
+        let mut gate_in = vec![0.0f32; len * 2 * d];
+        for t in 0..len {
+            gate_in[t * 2 * d..t * 2 * d + d].copy_from_slice(&x[t * d..(t + 1) * d]);
             gate_in[t * 2 * d + d..(t + 1) * 2 * d].copy_from_slice(&ev[t * d..(t + 1) * d]);
         }
         let eg = self
             .engram_gate_w
-            .matmul_seq(&gate_in, lc, Some(&self.engram_gate_b));
-        for i in 0..cx.len() {
-            cx[i] += sigmoid(eg[i]) * ev[i];
+            .matmul_seq(&gate_in, len, Some(&self.engram_gate_b));
+        for i in 0..x.len() {
+            x[i] += sigmoid(eg[i]) * ev[i];
         }
+    }
 
-        let q0_normed = if let Some(cl0) = self.c_layers.first() {
+    /// Precomputes all query-independent candidate tensors ONCE per registered tool:
+    /// - `v4/v6`: tokens, Stage-1 Potion-128, ColBERT `c_raw_norm`, `Engram`, `c_layers[0].conv`, `q0_normed`.
+    /// - `v7` (MICE): tokens, Stage-1 Potion-128, ColBERT `c_raw_norm`, `Engram`, ALL `c_pre_layers`
+    ///   (2 full BiLivConv + Monarch layers!), AND `c_xattn_layers[0]`'s `q0_normed`, `lam0`, `gate0`!
+    pub fn precompute_candidate(&self, text: &str) -> PrecomputedCandidate {
+        let mut c_ids = self
+            .tokenizer
+            .encode(text, self.cfg.max_c_tokens, self.cfg.tool_marker_id);
+        if c_ids.is_empty() {
+            c_ids.push(100);
+        }
+        let lc = c_ids.len().max(1);
+        let r = self.cfg.emb_factor_dim;
+        let d = self.cfg.d_model;
+
+        let mut c_raw = vec![0.0f32; lc * r];
+        for (i, &id) in c_ids.iter().enumerate() {
+            self.tok_emb
+                .decode_row_into(id as usize, &mut c_raw[i * r..(i + 1) * r]);
+        }
+        let stage1_embed = mean_norm_vec(&c_raw, lc, r);
+        let c_raw_norm = l2_normalize_rows(&c_raw, lc, r);
+
+        let c_proj = self.tok_proj.matmul_seq(&c_raw, lc, None);
+        let mut cx = zc_rms_norm_seq(&c_proj, lc, d, &self.emb_norm);
+        self.apply_engram_seq(&mut cx, &c_ids);
+
+        let (q0_normed, lam0, gate0) = if self.cfg.is_v7 {
+            for cpl in &self.c_pre_layers {
+                let n1 = zc_rms_norm_seq(&cx, lc, d, &cpl.norm1);
+                let cv = apply_biliv_conv(&n1, lc, d, &cpl.conv);
+                for i in 0..cx.len() {
+                    cx[i] += cv[i];
+                }
+                let n2 = zc_rms_norm_seq(&cx, lc, d, &cpl.norm2);
+                let ch = apply_monarch_mixer(&n2, lc, d, &cpl.ch);
+                for i in 0..cx.len() {
+                    cx[i] += ch[i];
+                }
+            }
+            if let Some(cxl0) = self.c_xattn_layers.first() {
+                let nx = zc_rms_norm_seq(&cx, lc, d, &cxl0.norm_x);
+                let q0 = project_q_normed(&nx, lc, d, self.cfg.num_q_heads, &cxl0.xattn);
+                let (l0, g0) = cxl0
+                    .xattn
+                    .diff_gate
+                    .as_ref()
+                    .map(|dg| project_diff_gate(&nx, lc, dg))
+                    .unwrap_or_default();
+                (q0, l0, g0)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            }
+        } else if let Some(cl0) = self.c_layers.first() {
             let nc = zc_rms_norm_seq(&cx, lc, d, &cl0.norm_conv);
             let cv = apply_biliv_conv(&nc, lc, d, &cl0.conv);
             for i in 0..cx.len() {
                 cx[i] += cv[i];
             }
             let nx = zc_rms_norm_seq(&cx, lc, d, &cl0.norm_x);
-            project_q_normed(&nx, lc, d, self.cfg.num_q_heads, &cl0.xattn)
+            let q0 = project_q_normed(&nx, lc, d, self.cfg.num_q_heads, &cl0.xattn);
+            (q0, Vec::new(), Vec::new())
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new(), Vec::new())
         };
 
         PrecomputedCandidate {
@@ -722,6 +918,8 @@ impl DualStreamRouter {
             c_raw_norm,
             cx_post_conv0: cx,
             q0_normed,
+            lam0,
+            gate0,
         }
     }
 
@@ -756,6 +954,9 @@ impl DualStreamRouter {
 
         let q_proj = self.tok_proj.matmul_seq(&q_raw, lq, None);
         let mut qx = zc_rms_norm_seq(&q_proj, lq, d, &self.emb_norm);
+        if self.cfg.query_engram {
+            self.apply_engram_seq(&mut qx, &q_ids);
+        }
         for ql in &self.q_layers {
             let n1 = zc_rms_norm_seq(&qx, lq, d, &ql.norm1);
             let cv = apply_biliv_conv(&n1, lq, d, &ql.conv);
@@ -772,21 +973,37 @@ impl DualStreamRouter {
         let qx_norm = l2_normalize_rows(&qx, lq, d);
         let qx_mean = mean_norm_vec(&qx_norm, lq, d);
 
-        let layer_q_kv: Vec<(Vec<f32>, Vec<f32>)> = self
-            .c_layers
-            .iter()
-            .map(|cl| {
-                let nq = zc_rms_norm_seq(&qx, lq, d, &cl.norm_q);
-                project_kv_normed(
-                    &nq,
-                    lq,
-                    d,
-                    self.cfg.num_q_heads,
-                    self.cfg.num_kv_heads,
-                    &cl.xattn,
-                )
-            })
-            .collect();
+        let layer_q_kv: Vec<(Vec<f32>, Vec<f32>)> = if self.cfg.is_v7 {
+            self.c_xattn_layers
+                .iter()
+                .map(|cxl| {
+                    let nq = zc_rms_norm_seq(&qx, lq, d, &cxl.norm_q);
+                    project_kv_normed(
+                        &nq,
+                        lq,
+                        d,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        &cxl.xattn,
+                    )
+                })
+                .collect()
+        } else {
+            self.c_layers
+                .iter()
+                .map(|cl| {
+                    let nq = zc_rms_norm_seq(&qx, lq, d, &cl.norm_q);
+                    project_kv_normed(
+                        &nq,
+                        lq,
+                        d,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        &cl.xattn,
+                    )
+                })
+                .collect()
+        };
 
         let qw_raw = self.q_pool_w.matmul_seq(&qx, lq, None);
         let qw_max = qw_raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -826,54 +1043,101 @@ impl DualStreamRouter {
             let exact_ov = (hits as f32) / (lq as f32);
 
             let mut cx = pc.cx_post_conv0.clone();
-            for (li, cl) in self.c_layers.iter().enumerate() {
-                if li == 0 {
-                    let (ref qk, ref qv) = layer_q_kv[0];
-                    let xa = apply_cross_attn_with_pre_q(
-                        &pc.q0_normed,
-                        lc,
-                        qk,
-                        qv,
-                        lq,
-                        d,
-                        self.cfg.num_q_heads,
-                        self.cfg.num_kv_heads,
-                        &cl.xattn,
-                    );
-                    for i in 0..cx.len() {
-                        cx[i] += xa[i];
-                    }
-                    let nch = zc_rms_norm_seq(&cx, lc, d, &cl.norm_ch);
-                    let ch = apply_monarch_mixer(&nch, lc, d, &cl.ch);
-                    for i in 0..cx.len() {
-                        cx[i] += ch[i];
-                    }
-                } else {
-                    let nc = zc_rms_norm_seq(&cx, lc, d, &cl.norm_conv);
-                    let cv = apply_biliv_conv(&nc, lc, d, &cl.conv);
-                    for i in 0..cx.len() {
-                        cx[i] += cv[i];
-                    }
-                    let nx = zc_rms_norm_seq(&cx, lc, d, &cl.norm_x);
+            if self.cfg.is_v7 {
+                for (li, cxl) in self.c_xattn_layers.iter().enumerate() {
                     let (ref qk, ref qv) = layer_q_kv[li];
-                    let xa = apply_cross_attn_with_kv(
-                        &nx,
-                        lc,
-                        qk,
-                        qv,
-                        lq,
-                        d,
-                        self.cfg.num_q_heads,
-                        self.cfg.num_kv_heads,
-                        &cl.xattn,
-                    );
+                    let xa = if li == 0 {
+                        let dg = if !pc.lam0.is_empty() && !pc.gate0.is_empty() {
+                            Some((pc.lam0.as_slice(), pc.gate0.as_slice()))
+                        } else {
+                            None
+                        };
+                        apply_cross_attn_with_pre_q(
+                            &pc.q0_normed,
+                            lc,
+                            qk,
+                            qv,
+                            lq,
+                            d,
+                            self.cfg.num_q_heads,
+                            self.cfg.num_kv_heads,
+                            &cxl.xattn,
+                            dg,
+                        )
+                    } else {
+                        let nx = zc_rms_norm_seq(&cx, lc, d, &cxl.norm_x);
+                        apply_cross_attn_with_kv(
+                            &nx,
+                            lc,
+                            qk,
+                            qv,
+                            lq,
+                            d,
+                            self.cfg.num_q_heads,
+                            self.cfg.num_kv_heads,
+                            &cxl.xattn,
+                        )
+                    };
                     for i in 0..cx.len() {
                         cx[i] += xa[i];
                     }
-                    let nch = zc_rms_norm_seq(&cx, lc, d, &cl.norm_ch);
-                    let ch = apply_monarch_mixer(&nch, lc, d, &cl.ch);
+                    let nch = zc_rms_norm_seq(&cx, lc, d, &cxl.norm_ch);
+                    let ch = apply_monarch_mixer(&nch, lc, d, &cxl.ch);
                     for i in 0..cx.len() {
                         cx[i] += ch[i];
+                    }
+                }
+            } else {
+                for (li, cl) in self.c_layers.iter().enumerate() {
+                    if li == 0 {
+                        let (ref qk, ref qv) = layer_q_kv[0];
+                        let xa = apply_cross_attn_with_pre_q(
+                            &pc.q0_normed,
+                            lc,
+                            qk,
+                            qv,
+                            lq,
+                            d,
+                            self.cfg.num_q_heads,
+                            self.cfg.num_kv_heads,
+                            &cl.xattn,
+                            None,
+                        );
+                        for i in 0..cx.len() {
+                            cx[i] += xa[i];
+                        }
+                        let nch = zc_rms_norm_seq(&cx, lc, d, &cl.norm_ch);
+                        let ch = apply_monarch_mixer(&nch, lc, d, &cl.ch);
+                        for i in 0..cx.len() {
+                            cx[i] += ch[i];
+                        }
+                    } else {
+                        let nc = zc_rms_norm_seq(&cx, lc, d, &cl.norm_conv);
+                        let cv = apply_biliv_conv(&nc, lc, d, &cl.conv);
+                        for i in 0..cx.len() {
+                            cx[i] += cv[i];
+                        }
+                        let nx = zc_rms_norm_seq(&cx, lc, d, &cl.norm_x);
+                        let (ref qk, ref qv) = layer_q_kv[li];
+                        let xa = apply_cross_attn_with_kv(
+                            &nx,
+                            lc,
+                            qk,
+                            qv,
+                            lq,
+                            d,
+                            self.cfg.num_q_heads,
+                            self.cfg.num_kv_heads,
+                            &cl.xattn,
+                        );
+                        for i in 0..cx.len() {
+                            cx[i] += xa[i];
+                        }
+                        let nch = zc_rms_norm_seq(&cx, lc, d, &cl.norm_ch);
+                        let ch = apply_monarch_mixer(&nch, lc, d, &cl.ch);
+                        for i in 0..cx.len() {
+                            cx[i] += ch[i];
+                        }
                     }
                 }
             }
@@ -1085,8 +1349,6 @@ impl DualStreamRouter {
         let lq = q_ids.len().max(1);
         let r = self.cfg.emb_factor_dim;
         let d = self.cfg.d_model;
-        let ed = self.cfg.engram_dim;
-        let buckets = self.cfg.engram_buckets as u64;
 
         // 1. Decode query raw Potion-128 embeddings & run 2-layer Query Encoder ONCE!
         let mut q_raw = vec![0.0f32; lq * r];
@@ -1098,6 +1360,9 @@ impl DualStreamRouter {
 
         let q_proj = self.tok_proj.matmul_seq(&q_raw, lq, None);
         let mut qx = zc_rms_norm_seq(&q_proj, lq, d, &self.emb_norm);
+        if self.cfg.query_engram {
+            self.apply_engram_seq(&mut qx, q_ids);
+        }
         for ql in &self.q_layers {
             let n1 = zc_rms_norm_seq(&qx, lq, d, &ql.norm1);
             let cv = apply_biliv_conv(&n1, lq, d, &ql.conv);
@@ -1114,22 +1379,38 @@ impl DualStreamRouter {
         let qx_norm = l2_normalize_rows(&qx, lq, d);
         let qx_mean = mean_norm_vec(&qx_norm, lq, d);
 
-        // Precompute normed query K/V for all 3 candidate cross-attention layers ONCE!
-        let layer_q_kv: Vec<(Vec<f32>, Vec<f32>)> = self
-            .c_layers
-            .iter()
-            .map(|cl| {
-                let nq = zc_rms_norm_seq(&qx, lq, d, &cl.norm_q);
-                project_kv_normed(
-                    &nq,
-                    lq,
-                    d,
-                    self.cfg.num_q_heads,
-                    self.cfg.num_kv_heads,
-                    &cl.xattn,
-                )
-            })
-            .collect();
+        // Precompute normed query K/V for candidate cross-attention layers ONCE!
+        let layer_q_kv: Vec<(Vec<f32>, Vec<f32>)> = if self.cfg.is_v7 {
+            self.c_xattn_layers
+                .iter()
+                .map(|cxl| {
+                    let nq = zc_rms_norm_seq(&qx, lq, d, &cxl.norm_q);
+                    project_kv_normed(
+                        &nq,
+                        lq,
+                        d,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        &cxl.xattn,
+                    )
+                })
+                .collect()
+        } else {
+            self.c_layers
+                .iter()
+                .map(|cl| {
+                    let nq = zc_rms_norm_seq(&qx, lq, d, &cl.norm_q);
+                    project_kv_normed(
+                        &nq,
+                        lq,
+                        d,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        &cl.xattn,
+                    )
+                })
+                .collect()
+        };
 
         // Attention-pool query summary vector h_q [d]
         let qw_raw = self.q_pool_w.matmul_seq(&qx, lq, None);
@@ -1177,61 +1458,72 @@ impl DualStreamRouter {
 
             let c_proj = self.tok_proj.matmul_seq(&c_raw, lc, None);
             let mut cx = zc_rms_norm_seq(&c_proj, lc, d, &self.emb_norm);
+            self.apply_engram_seq(&mut cx, c_ids);
 
-            // 0-FLOP DeepSeek Engram conditional memory on candidate tokens
-            let canon: Vec<u32> = c_ids.iter().map(|&id| self.tokenizer.canonical_id(id)).collect();
-            let mut eng_raw = vec![0.0f32; lc * (2 * ed)];
-            for t in 0..lc {
-                let c0 = canon[t];
-                let c1 = if t >= 1 { canon[t - 1] } else { 0 };
-                let c2 = if t >= 2 { canon[t - 2] } else { 0 };
-                let bi = (fnv1a_pair(c1, c0, ENGRAM_BI_SEED) % buckets) as usize;
-                let tri = (fnv1a_triple(c2, c1, c0, ENGRAM_TRI_SEED) % buckets) as usize;
-                let base = t * 2 * ed;
-                self.engram_table.decode_row_into(bi, &mut eng_raw[base..base + ed]);
-                self.engram_table
-                    .decode_row_into(tri, &mut eng_raw[base + ed..base + 2 * ed]);
-            }
-            let ev = self.engram_proj.matmul_seq(&eng_raw, lc, None);
-            let mut gate_in = vec![0.0f32; lc * 2 * d];
-            for t in 0..lc {
-                gate_in[t * 2 * d..t * 2 * d + d].copy_from_slice(&cx[t * d..(t + 1) * d]);
-                gate_in[t * 2 * d + d..(t + 1) * 2 * d].copy_from_slice(&ev[t * d..(t + 1) * d]);
-            }
-            let eg = self
-                .engram_gate_w
-                .matmul_seq(&gate_in, lc, Some(&self.engram_gate_b));
-            for i in 0..cx.len() {
-                cx[i] += sigmoid(eg[i]) * ev[i];
-            }
-
-            // 3 Candidate Cross-Attention + BiLivConv + Monarch layers
-            for (li, cl) in self.c_layers.iter().enumerate() {
-                let nc = zc_rms_norm_seq(&cx, lc, d, &cl.norm_conv);
-                let cv = apply_biliv_conv(&nc, lc, d, &cl.conv);
-                for i in 0..cx.len() {
-                    cx[i] += cv[i];
+            if self.cfg.is_v7 {
+                for cpl in &self.c_pre_layers {
+                    let n1 = zc_rms_norm_seq(&cx, lc, d, &cpl.norm1);
+                    let cv = apply_biliv_conv(&n1, lc, d, &cpl.conv);
+                    for i in 0..cx.len() {
+                        cx[i] += cv[i];
+                    }
+                    let n2 = zc_rms_norm_seq(&cx, lc, d, &cpl.norm2);
+                    let ch = apply_monarch_mixer(&n2, lc, d, &cpl.ch);
+                    for i in 0..cx.len() {
+                        cx[i] += ch[i];
+                    }
                 }
-                let nx = zc_rms_norm_seq(&cx, lc, d, &cl.norm_x);
-                let (ref qk, ref qv) = layer_q_kv[li];
-                let xa = apply_cross_attn_with_kv(
-                    &nx,
-                    lc,
-                    qk,
-                    qv,
-                    lq,
-                    d,
-                    self.cfg.num_q_heads,
-                    self.cfg.num_kv_heads,
-                    &cl.xattn,
-                );
-                for i in 0..cx.len() {
-                    cx[i] += xa[i];
+                for (li, cxl) in self.c_xattn_layers.iter().enumerate() {
+                    let nx = zc_rms_norm_seq(&cx, lc, d, &cxl.norm_x);
+                    let (ref qk, ref qv) = layer_q_kv[li];
+                    let xa = apply_cross_attn_with_kv(
+                        &nx,
+                        lc,
+                        qk,
+                        qv,
+                        lq,
+                        d,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        &cxl.xattn,
+                    );
+                    for i in 0..cx.len() {
+                        cx[i] += xa[i];
+                    }
+                    let nch = zc_rms_norm_seq(&cx, lc, d, &cxl.norm_ch);
+                    let ch = apply_monarch_mixer(&nch, lc, d, &cxl.ch);
+                    for i in 0..cx.len() {
+                        cx[i] += ch[i];
+                    }
                 }
-                let nch = zc_rms_norm_seq(&cx, lc, d, &cl.norm_ch);
-                let ch = apply_monarch_mixer(&nch, lc, d, &cl.ch);
-                for i in 0..cx.len() {
-                    cx[i] += ch[i];
+            } else {
+                for (li, cl) in self.c_layers.iter().enumerate() {
+                    let nc = zc_rms_norm_seq(&cx, lc, d, &cl.norm_conv);
+                    let cv = apply_biliv_conv(&nc, lc, d, &cl.conv);
+                    for i in 0..cx.len() {
+                        cx[i] += cv[i];
+                    }
+                    let nx = zc_rms_norm_seq(&cx, lc, d, &cl.norm_x);
+                    let (ref qk, ref qv) = layer_q_kv[li];
+                    let xa = apply_cross_attn_with_kv(
+                        &nx,
+                        lc,
+                        qk,
+                        qv,
+                        lq,
+                        d,
+                        self.cfg.num_q_heads,
+                        self.cfg.num_kv_heads,
+                        &cl.xattn,
+                    );
+                    for i in 0..cx.len() {
+                        cx[i] += xa[i];
+                    }
+                    let nch = zc_rms_norm_seq(&cx, lc, d, &cl.norm_ch);
+                    let ch = apply_monarch_mixer(&nch, lc, d, &cl.ch);
+                    for i in 0..cx.len() {
+                        cx[i] += ch[i];
+                    }
                 }
             }
             cx = zc_rms_norm_seq(&cx, lc, d, &self.c_final_norm);
@@ -1411,47 +1703,133 @@ impl DualStreamRouter {
             markers[(2 + k) * d + c] = self.sec_token[c] + cand_max[c] + self.role_emb[3 * d + c];
         }
 
-        for dl in &self.dh_layers {
-            let n1 = zc_rms_norm_seq(&markers, m_len, d, &dl.norm1);
-            let (mk, mv) = project_kv_normed(
-                &n1,
-                m_len,
-                d,
-                self.cfg.num_q_heads,
-                self.cfg.num_kv_heads,
-                &dl.attn,
-            );
-            let attn = apply_cross_attn_with_kv(
-                &n1,
-                m_len,
-                &mk,
-                &mv,
-                m_len,
-                d,
-                self.cfg.num_q_heads,
-                self.cfg.num_kv_heads,
-                &dl.attn,
-            );
-            for i in 0..markers.len() {
-                markers[i] += attn[i];
-            }
-            let n2 = zc_rms_norm_seq(&markers, m_len, d, &dl.norm2);
-            let gate = dl.w_gate.matmul_seq(&n2, m_len, None);
-            let up = dl.w_up.matmul_seq(&n2, m_len, None);
-            let mut mid = vec![0.0f32; gate.len()];
-            for i in 0..gate.len() {
-                mid[i] = silu(gate[i]) * up[i];
-            }
-            let down = dl.w_down.matmul_seq(&mid, m_len, None);
-            for i in 0..markers.len() {
-                markers[i] += down[i];
-            }
-        }
-        let m_out = zc_rms_norm_seq(&markers, m_len, d, &self.dh_norm);
+        let (m_out, m_out_s1_owned) = if self.cfg.is_v7 {
+            let mut s0 = markers.clone();
+            let mut s1 = markers;
+            let mut x_in = vec![0.0f32; m_len * d];
+            for dl in &self.dh_layers {
+                let mhc = dl.mhc.as_ref().expect("v7 mHC-2 weights");
+                // Attention mHC-2 step
+                let a_max = mhc.attn_pre[0].max(mhc.attn_pre[1]);
+                let e0 = (mhc.attn_pre[0] - a_max).exp();
+                let e1 = (mhc.attn_pre[1] - a_max).exp();
+                let w0 = e0 / (e0 + e1);
+                let w1 = e1 / (e0 + e1);
+                for i in 0..x_in.len() {
+                    x_in[i] = w0 * s0[i] + w1 * s1[i];
+                }
+                let n1 = zc_rms_norm_seq(&x_in, m_len, d, &dl.norm1);
+                let (mk, mv) = project_kv_normed(
+                    &n1,
+                    m_len,
+                    d,
+                    self.cfg.num_q_heads,
+                    self.cfg.num_kv_heads,
+                    &dl.attn,
+                );
+                let attn = apply_cross_attn_with_kv(
+                    &n1,
+                    m_len,
+                    &mk,
+                    &mv,
+                    m_len,
+                    d,
+                    self.cfg.num_q_heads,
+                    self.cfg.num_kv_heads,
+                    &dl.attn,
+                );
+                let p = sigmoid(mhc.attn_res);
+                let q = 1.0 - p;
+                let po0 = 2.0 * sigmoid(mhc.attn_post[0]);
+                let po1 = 2.0 * sigmoid(mhc.attn_post[1]);
+                for i in 0..s0.len() {
+                    let a = s0[i];
+                    let b = s1[i];
+                    s0[i] = p * a + q * b + po0 * attn[i];
+                    s1[i] = q * a + p * b + po1 * attn[i];
+                }
 
+                // SwiGLU FFN mHC-2 step
+                let f_max = mhc.ffn_pre[0].max(mhc.ffn_pre[1]);
+                let fe0 = (mhc.ffn_pre[0] - f_max).exp();
+                let fe1 = (mhc.ffn_pre[1] - f_max).exp();
+                let fw0 = fe0 / (fe0 + fe1);
+                let fw1 = fe1 / (fe0 + fe1);
+                for i in 0..x_in.len() {
+                    x_in[i] = fw0 * s0[i] + fw1 * s1[i];
+                }
+                let n2 = zc_rms_norm_seq(&x_in, m_len, d, &dl.norm2);
+                let gate = dl.w_gate.matmul_seq(&n2, m_len, None);
+                let up = dl.w_up.matmul_seq(&n2, m_len, None);
+                let mut mid = vec![0.0f32; gate.len()];
+                for i in 0..gate.len() {
+                    mid[i] = silu(gate[i]) * up[i];
+                }
+                let down = dl.w_down.matmul_seq(&mid, m_len, None);
+                let pf = sigmoid(mhc.ffn_res);
+                let qf = 1.0 - pf;
+                let fpo0 = 2.0 * sigmoid(mhc.ffn_post[0]);
+                let fpo1 = 2.0 * sigmoid(mhc.ffn_post[1]);
+                for i in 0..s0.len() {
+                    let a = s0[i];
+                    let b = s1[i];
+                    s0[i] = pf * a + qf * b + fpo0 * down[i];
+                    s1[i] = qf * a + pf * b + fpo1 * down[i];
+                }
+            }
+            let out0 = zc_rms_norm_seq(&s0, m_len, d, &self.dh_norm);
+            let out1 = zc_rms_norm_seq(
+                &s1,
+                m_len,
+                d,
+                self.dh_norm_1.as_deref().unwrap_or(&self.dh_norm),
+            );
+            (out0, Some(out1))
+        } else {
+            for dl in &self.dh_layers {
+                let n1 = zc_rms_norm_seq(&markers, m_len, d, &dl.norm1);
+                let (mk, mv) = project_kv_normed(
+                    &n1,
+                    m_len,
+                    d,
+                    self.cfg.num_q_heads,
+                    self.cfg.num_kv_heads,
+                    &dl.attn,
+                );
+                let attn = apply_cross_attn_with_kv(
+                    &n1,
+                    m_len,
+                    &mk,
+                    &mv,
+                    m_len,
+                    d,
+                    self.cfg.num_q_heads,
+                    self.cfg.num_kv_heads,
+                    &dl.attn,
+                );
+                for i in 0..markers.len() {
+                    markers[i] += attn[i];
+                }
+                let n2 = zc_rms_norm_seq(&markers, m_len, d, &dl.norm2);
+                let gate = dl.w_gate.matmul_seq(&n2, m_len, None);
+                let up = dl.w_up.matmul_seq(&n2, m_len, None);
+                let mut mid = vec![0.0f32; gate.len()];
+                for i in 0..gate.len() {
+                    mid[i] = silu(gate[i]) * up[i];
+                }
+                let down = dl.w_down.matmul_seq(&mid, m_len, None);
+                for i in 0..markers.len() {
+                    markers[i] += down[i];
+                }
+            }
+            (zc_rms_norm_seq(&markers, m_len, d, &self.dh_norm), None)
+        };
+
+        let m_sec = m_out_s1_owned.as_deref().unwrap_or(&m_out);
         let q_out = &m_out[0..d];
-        let abs_out = &m_out[(1 + k) * d..(2 + k) * d];
-        let sec_out = &m_out[(2 + k) * d..(3 + k) * d];
+        let q_s1 = &m_sec[0..d];
+        let abs_out = &m_sec[(1 + k) * d..(2 + k) * d];
+        let sec_out = &m_sec[(2 + k) * d..(3 + k) * d];
         let temp = self.log_temp.exp().clamp(0.25, 4.0);
         let inv_sqrt_d = (d as f32).sqrt().recip();
 
@@ -1545,7 +1923,7 @@ impl DualStreamRouter {
             }
         };
         let mut abs_in = vec![0.0f32; 2 * d + 6];
-        abs_in[0..d].copy_from_slice(q_out);
+        abs_in[0..d].copy_from_slice(q_s1);
         abs_in[d..2 * d].copy_from_slice(abs_out);
         abs_in[2 * d] = safe_max(rq2c_v);
         abs_in[2 * d + 1] = safe_mean(rq2c_v);
@@ -1570,7 +1948,7 @@ impl DualStreamRouter {
 
         // Guard head
         let mut grd_in = vec![0.0f32; 2 * d];
-        grd_in[0..d].copy_from_slice(q_out);
+        grd_in[0..d].copy_from_slice(q_s1);
         grd_in[d..2 * d].copy_from_slice(sec_out);
         self.guard_0_w
             .matvec_add(&grd_in, &mut half_hid, Some(&self.guard_0_b));
