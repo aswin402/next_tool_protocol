@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "next-tool-protocol"
+version = "0.0.6"
+description = "Zero-dependency Python SDK for Next Tool Protocol (ToolLattice + Lattice-Decide-10M v8 C-ABI)"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["next_tool_protocol*"]

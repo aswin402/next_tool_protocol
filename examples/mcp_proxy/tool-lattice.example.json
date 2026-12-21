@@ -1,0 +1,11 @@
+{
+  "workspace": ".",
+  "audit_log": "audit.jsonl",
+  "policy": {
+    "deny_tools": [],
+    "ask_tools": ["orders.refund_order", "shell.exec"]
+  },
+  "mcp_stdio": [],
+  "mcp_http": [],
+  "utcp": []
+}

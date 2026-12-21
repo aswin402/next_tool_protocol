@@ -1,0 +1,28 @@
+{
+  "name": "@next-tool-protocol/wasm",
+  "version": "0.0.6",
+  "description": "Zero-dependency WebAssembly Edge SDK for Next Tool Protocol (ToolLattice + Lattice-Decide-10M v8)",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "README.md"
+  ],
+  "keywords": [
+    "mcp",
+    "tool-routing",
+    "wasm",
+    "ai-agents",
+    "lattice-decide",
+    "tool-lattice"
+  ],
+  "license": "MIT"
+}

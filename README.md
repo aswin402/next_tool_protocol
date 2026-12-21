@@ -8,7 +8,7 @@
   </p>
 
   <p>
-    <a href="https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.5"><img src="https://img.shields.io/badge/version-v0.0.5-blue.svg" alt="Version v0.0.5" /></a>
+    <a href="https://github.com/aswin402/next_tool_protocol/releases/tag/v0.0.6"><img src="https://img.shields.io/badge/version-v0.0.6-blue.svg" alt="Version v0.0.6" /></a>
     <img src="https://img.shields.io/badge/rust-pure%20std%20(0%20crates)-orange.svg" alt="Pure Rust Zero Dependencies" />
     <img src="https://img.shields.io/badge/MCPTox-8%2F8%20(0%2F12%20FP)-brightgreen.svg" alt="8/8 MCPTox Blocked 0/12 FP" />
     <img src="https://img.shields.io/badge/wasm32-875%20KB-654ff0.svg" alt="875 KB WASM" />
@@ -225,6 +225,44 @@ let decision = lattice.plan_turn_hybrid_v4(
     &world,
     ContextBudget::slm_4k(),
 )?;
+```
+
+### Python SDK (`sdk/python/` — Zero External Dependencies)
+
+```python
+from next_tool_protocol import NextToolRouter
+
+with NextToolRouter(model="v8") as router:
+    router.register_tool("git.diff", "Inspect line-by-line git diff of uncommitted local code changes")
+    router.register_tool("k8s.pod_logs", "Fetch recent container logs from a Kubernetes pod")
+
+    res = router.plan("Show me the git diff of my uncommitted local changes")
+    # res.selected == ["git.diff"], res.abstained == False, res.guard_flagged == False
+
+    # Loop-1 Online RSI (< 0.03 ms, 0 GPU)
+    router.record_feedback("run zephyr-quasar check", "k8s.pod_logs", success=True)
+```
+
+### WebAssembly Edge SDK (`sdk/wasm/` — `@next-tool-protocol/wasm`, `875 KB`, 0 npm deps)
+
+```js
+import { NextToolWasmRouter } from "./sdk/wasm/index.mjs";
+
+const router = await NextToolWasmRouter.create({ wasmBytes, modelBytes });
+router.registerTool({ name: "git.diff", description: "Inspect line-by-line git diff of uncommitted local changes" });
+const res = router.plan("Show me the git diff of my uncommitted local changes");
+// Verified live on Bun: 48.3 ms cold load, 13.6 ms v8 routing, 0.997 abstain parity
+```
+
+### Loop-2 Autonomous RSI Consolidation (`model/lattice_decide/loop2_consolidate.py`)
+
+Consolidates verified Loop-1 traces back into `.tld` weights with frozen `[SEC]`/`[ABS]` safety heads and an automated Pure-Rust hard promotion gate (`8/8` MCPTox, `0/12` FP, `4/4` Abstain, zero forgetting):
+
+```bash
+PYTHONPATH=model python3 -m lattice_decide.loop2_consolidate \
+  --baseline-tld model/checkpoints/lattice_decide_10m_v8_q8q4.tld \
+  --candidate-tld model/checkpoints/candidate_v8.tld \
+  --promote-to model/checkpoints/promoted_v8.tld
 ```
 
 ### C-ABI FFI (`libtool_lattice.so` / `.dylib` / `.dll`)

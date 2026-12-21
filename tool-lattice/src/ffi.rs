@@ -357,12 +357,17 @@ pub unsafe extern "C" fn tl_load_neural_v4(
         match DualStreamRouter::from_tld_file(Path::new(path_str)) {
             Ok(router) => {
                 let vocab_size = router.config().vocab_size;
+                let arch = if router.config().is_v7 {
+                    "dual_stream_v7"
+                } else {
+                    "dual_stream_v4"
+                };
                 let eng = &mut *engine;
                 eng.inner.dual_stream_router = Some(Arc::new(router));
                 eng.inner.rebuild_v4_embeds();
                 let mut m = BTreeMap::new();
                 m.insert("ok".into(), JsonValue::Bool(true));
-                m.insert("arch".into(), JsonValue::Str("dual_stream_v4".into()));
+                m.insert("arch".into(), JsonValue::Str(arch.into()));
                 m.insert("vocab_size".into(), JsonValue::Int(vocab_size as i64));
                 JsonValue::Object(m).to_canonical_json()
             }
@@ -391,12 +396,17 @@ pub unsafe extern "C" fn tl_load_neural_v4_bytes(
         match DualStreamRouter::from_tld_bytes(slice) {
             Ok(router) => {
                 let vocab_size = router.config().vocab_size;
+                let arch = if router.config().is_v7 {
+                    "dual_stream_v7"
+                } else {
+                    "dual_stream_v4"
+                };
                 let eng = &mut *engine;
                 eng.inner.dual_stream_router = Some(Arc::new(router));
                 eng.inner.rebuild_v4_embeds();
                 let mut m = BTreeMap::new();
                 m.insert("ok".into(), JsonValue::Bool(true));
-                m.insert("arch".into(), JsonValue::Str("dual_stream_v4".into()));
+                m.insert("arch".into(), JsonValue::Str(arch.into()));
                 m.insert("vocab_size".into(), JsonValue::Int(vocab_size as i64));
                 JsonValue::Object(m).to_canonical_json()
             }

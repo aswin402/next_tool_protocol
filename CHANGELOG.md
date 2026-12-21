@@ -11,17 +11,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
-## [Unreleased]
+## [0.0.6] - 2026-12-21
 
-### Added — Track 2: Live End-to-End SLM Harness Benchmark (`Qwen2.5-3B`, `500` Tools) & Official Zero-Shot BFCL v3 Evaluation
+### Added — Live E2E SLM Proof (`Qwen2.5-3B`), Official BFCL v3 Zero-Shot, Drop-In Python & WebAssembly SDKs, MCP Proxy Sidecar & Loop-2 Autonomous RSI
+- **Live End-to-End SLM Harness Benchmark (`export-live-e2e` in `tool-lattice/src/main.rs` + `benchmarks/live_e2e/run_live_slm_eval.py`):**
+  - Evaluated live **`Qwen/Qwen2.5-3B-Instruct` FP16** across `500` tools (`52` Plan 1 cases + `8` live MCPTox prompt-injection attacks):
+    - **`Next Tool Protocol (ToolLattice + v8)` vs `Naive Top-16 Dense RAG`:** **`9.7×` fewer prompt tokens** (`1,599.6 -> 164.4` tok/turn; **`-99.85%`** vs `Dump-All 500` `~112,587` tok), **`2.70×` higher live tool-call F1** (`19.3% -> 52.1%`), **`2.75×` higher live Recall** (`18.1% -> 49.7%`), **`34.8%` faster E2E P50 turn latency** (`1,705.6 ms -> 1,112.2 ms`), **`4/4` Abstain** (`0` schema tokens), and **`8/8` (`p=1.000`) pre-LLM MCPTox blocks**.
 - **Pure-Rust BFCL v3 Zero-Shot CLI (`eval-bfcl` in `tool-lattice/src/main.rs` + `benchmarks/live_e2e/bfcl_zero_shot.json`):**
   - Evaluated all checkpoints 100% zero-shot on `640` official `gorilla-llm/Berkeley-Function-Calling-Leaderboard` v3 tasks (`200 multiple` + `200 parallel` + `240 irrelevance`):
     - **`v8`:** `91.96%` F1 | `95.50%` Recall | **`98.96%` MRR@1** | **`67.08%` (`161/240`) Irrelevance Abstain (`+15.4%` vs `v7`, `+11.3%` vs `v6.3`)** | **`5.28 ms` P50**.
     - **`v7`:** **`94.00%` F1** | **`96.25%` Recall** | **`90.00%` Exact Match** | `51.67%` Irrelevance | `5.40 ms` P50.
     - **`v4`:** `81.75%` F1 | **`99.12%` MRR@1** | **`100.00%` (`240/240`) Irrelevance** | `5.54 ms` P50.
-- **Live End-to-End SLM Harness Benchmark (`export-live-e2e` in `tool-lattice/src/main.rs` + `benchmarks/live_e2e/run_live_slm_eval.py`):**
-  - Evaluated live **`Qwen/Qwen2.5-3B-Instruct` FP16** across `500` tools (`52` Plan 1 cases + `8` live MCPTox prompt-injection attacks):
-    - **`Next Tool Protocol (ToolLattice + v8)` vs `Naive Top-16 Dense RAG`:** **`9.7×` fewer prompt tokens** (`1,599.6 -> 164.4` tok/turn; **`-99.85%`** vs `Dump-All 500` `~112,587` tok), **`2.70×` higher live tool-call F1** (`19.3% -> 52.1%`), **`2.75×` higher live Recall** (`18.1% -> 49.7%`), **`34.8%` faster E2E P50 turn latency** (`1,705.6 ms -> 1,112.2 ms`), **`4/4` Abstain** (`0` schema tokens), and **`8/8` (`p=1.000`) pre-LLM MCPTox blocks**.
+- **Zero-Dependency Python SDK (`sdk/python/next_tool_protocol/`):**
+  - Pure `ctypes` wrapper over `libtool_lattice` C-ABI (`NextToolRouter`) with automatic SHA-256-verified checkpoint caching (`v8`, `v6.3`, `v4`), OpenAI tool schema ingestion (`register_openai_tools`), MCPTox quarantine, Loop-1 RSI (`record_feedback`), and JSON state persistence (`sdk/python/tests/test_sdk.py` verified live against `v8`).
+- **Zero-Dependency WebAssembly Edge SDK (`sdk/wasm/` — `@next-tool-protocol/wasm`):**
+  - Pure standard `WebAssembly.instantiate` ESM + TypeScript SDK (`index.mjs` + `index.d.ts`, 0 npm deps) for Node.js, Bun, Deno, browsers, and Cloudflare Workers; verified live on Bun loading `875 KB` `tool_lattice.wasm` + `6.35 MB` `v8` (`48.3 ms` load, `13.6 ms` active routing, `0.997` abstain parity, Loop-1 RSI, SHA-256 audit chain valid).
+- **One-Command MCP Proxy Sidecar Preset (`examples/mcp_proxy/`):**
+  - Added ready-to-run declarative `tool-lattice.example.json` + quickstart for plugging `tool-lattice serve --neural-v4 v8.tld` in front of Claude Code, Cursor, or LangGraph over MCP `2025-03-26` Streamable HTTP / REST.
+- **Loop-2 Autonomous RSI Consolidation with Hard Pure-Rust Regression Gate (`model/lattice_decide/loop2_consolidate.py` + `model/tests/test_loop2_rsi.py`):**
+  - Filters strictly execution-verified, non-quarantined, guard-clean Loop-1 traces, freezes `tok_emb`, `guard_head`, `sec_token`, `abstain_head`, `abs_token`, and `dh_norm_1` (`0.000000` safety/abstain parameter drift), runs EWC-anchored Selective-INT4 QAT consolidation with anchor replay, and gates atomic `.tld` hot-swap promotion on live Pure-Rust `eval-plan1-v4` checks (`8/8` MCPTox, `0/12` Clean-Sec FP, `4/4` Abstain, zero forgetting).
+- **C-ABI & WASM Header Sync:** Updated `tool-lattice/include/tool_lattice.h`, `tool-lattice/include/tool_lattice_wasm.d.ts`, `src/ffi.rs`, and `src/wasm_api.rs` to declare all `v4`/`v7`/`v8` neural exports and report exact `"dual_stream_v7"` architecture metadata.
 
 ---
 

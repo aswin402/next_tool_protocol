@@ -175,6 +175,11 @@ pub unsafe extern "C" fn tl_wasm_load_neural_v4(handle: u32, ptr: *const u8, len
         Err(e) => return json_err(&e.to_string()),
     };
     let vocab_size = router.config().vocab_size;
+    let arch = if router.config().is_v7 {
+        "dual_stream_v7"
+    } else {
+        "dual_stream_v4"
+    };
     ENGINES.with(|cell| {
         let mut table = cell.borrow_mut();
         let Some(eng) = table.map.get_mut(&handle) else {
@@ -184,7 +189,7 @@ pub unsafe extern "C" fn tl_wasm_load_neural_v4(handle: u32, ptr: *const u8, len
         eng.lattice.rebuild_v4_embeds();
         let mut m = BTreeMap::new();
         m.insert("ok".into(), JsonValue::Bool(true));
-        m.insert("arch".into(), JsonValue::Str("dual_stream_v4".into()));
+        m.insert("arch".into(), JsonValue::Str(arch.into()));
         m.insert("vocab_size".into(), JsonValue::Int(vocab_size as i64));
         pack_utf8(JsonValue::Object(m).to_canonical_json())
     })

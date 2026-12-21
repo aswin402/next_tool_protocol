@@ -14,6 +14,8 @@ export interface ToolLatticeWasmExports {
   tl_wasm_version(): PackedUtf8PtrLen;
   tl_wasm_engine_new(cfgPtr: number, cfgLen: number): number;
   tl_wasm_engine_free(handle: number): void;
+  tl_wasm_load_neural_v4(handle: number, tldPtr: number, tldLen: number): PackedUtf8PtrLen;
+  tl_wasm_plan_turn_v4(handle: number, jsonPtr: number, jsonLen: number): PackedUtf8PtrLen;
   tl_wasm_register_tool(handle: number, jsonPtr: number, jsonLen: number): PackedUtf8PtrLen;
   tl_wasm_register_skill_md(handle: number, mdPtr: number, mdLen: number): PackedUtf8PtrLen;
   tl_wasm_hydrate_skill(handle: number, jsonPtr: number, jsonLen: number): PackedUtf8PtrLen;

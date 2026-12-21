@@ -45,6 +45,15 @@ int32_t tl_record_feedback(
 char *tl_export_state_json(const TlEngine *engine);
 int32_t tl_import_state_json(TlEngine *engine, const char *state_json);
 
+char *tl_load_neural_v4(TlEngine *engine, const char *tld_path);
+char *tl_load_neural_v4_bytes(TlEngine *engine, const uint8_t *bytes, size_t len);
+char *tl_plan_turn_v4_json(
+    TlEngine *engine,
+    const char *query,
+    const char *world_predicates_json,
+    const char *budget_profile
+);
+
 #ifdef __cplusplus
 }
 #endif
