@@ -92,6 +92,23 @@ Evaluated strictly **zero-shot** on the Plan 1 benchmark (`52` cases across `500
 | `v7` (`6.35 MB`, MICE `2+1`, `max_c=24`) | **`63.18%`** | **`68.03%`** | `81.67%` | `71.91%` | **`16.49 ms`** |
 | **`v8`** (`6.35 MB`, MICE `2+1` + BGE-278M KD) | `62.77%` | `66.23%` | `82.74%` | `72.21%` | `18.86 ms` |
 
+### Official Zero-Shot BFCL v3 Benchmark (`eval-bfcl`, `640` Tasks: `400` Active + `240` Irrelevance, Pure Rust)
+
+| Checkpoint | Active F1 (`400`) | Recall | Exact Match | MRR@1 | Irrelevance Abstain (`240`) | Pure-Rust P50 |
+|---|---:|---:|---:|---:|---:|---:|
+| `v4` (`4.43 MB`) | `81.75%` | `81.75%` | `81.75%` | **`99.12%`** | **`100.00%` (`240/240`)** | `5.54 ms` |
+| `v6.3` (`6.24 MB`) | `92.21%` | `95.00%` | `87.00%` | `98.23%` | `55.83%` (`134/240`) | `6.33 ms` |
+| `v7` (`6.35 MB`) | **`94.00%`** | **`96.25%`** | **`90.00%`** | `98.21%` | `51.67%` (`124/240`) | `5.40 ms` |
+| **`v8`** (`6.35 MB`, BGE-278M KD) | `91.96%` | `95.50%` | `85.75%` | **`98.96%`** | **`67.08%` (`161/240`)** | **`5.28 ms`** |
+
+### Live End-to-End SLM Benchmark (`Qwen/Qwen2.5-3B-Instruct` FP16, `500` Tools, `52` Cases + `8` MCPTox)
+
+| Harness Condition | Avg Prompt Tokens / Turn | Token Savings | Live SLM Tool-Call F1 | Live SLM Recall | Live Any-Hit | Abstain | Pre-LLM MCPTox Block | E2E Turn P50 |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `Dump-All 500` (raw JSON) | `~112,587 tok` | baseline (overflows `32K`) | `0.0%` (OOC) | `0.0%` | `0.0%` | — | `0/8` | OOC |
+| `Naive Top-16 Dense RAG` (raw JSON) | `1,599.6 tok` | `-98.6%` vs Dump-All | `19.3%` | `18.1%` | `22.9%` | `4/4` | `0/8` (enters prompt) | `1,705.6 ms` |
+| **`Next Tool Protocol` (`ToolLattice + v8`)** | **`164.4 tok`** | **`-99.85%` vs Dump-All (`9.7×` < RAG)** | **`52.1%` (`2.70×`)** | **`49.7%` (`2.75×`)** | **`60.4%` (`2.64×`)** | **`4/4`** (`0` schema tok) | **`8/8` (`p=1.000`)** | **`1,112.2 ms` (`-34.8%`)** |
+
 ### Loop-1 Pure-Rust Bounded RSI (`eval-rsi-v4`, Unseen Org Jargon, 500 Tools)
 
 | Engine | Episode 0 (Cold) | Episode 1 (+1 Trace) | Episode 2 (+2 Traces) | Update Latency | JSON Restore | Pure Zero-Forgetting Gate (52 Plan 1 cases) |

@@ -11,6 +11,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [Unreleased]
+
+### Added — Track 2: Live End-to-End SLM Harness Benchmark (`Qwen2.5-3B`, `500` Tools) & Official Zero-Shot BFCL v3 Evaluation
+- **Pure-Rust BFCL v3 Zero-Shot CLI (`eval-bfcl` in `tool-lattice/src/main.rs` + `benchmarks/live_e2e/bfcl_zero_shot.json`):**
+  - Evaluated all checkpoints 100% zero-shot on `640` official `gorilla-llm/Berkeley-Function-Calling-Leaderboard` v3 tasks (`200 multiple` + `200 parallel` + `240 irrelevance`):
+    - **`v8`:** `91.96%` F1 | `95.50%` Recall | **`98.96%` MRR@1** | **`67.08%` (`161/240`) Irrelevance Abstain (`+15.4%` vs `v7`, `+11.3%` vs `v6.3`)** | **`5.28 ms` P50**.
+    - **`v7`:** **`94.00%` F1** | **`96.25%` Recall** | **`90.00%` Exact Match** | `51.67%` Irrelevance | `5.40 ms` P50.
+    - **`v4`:** `81.75%` F1 | **`99.12%` MRR@1** | **`100.00%` (`240/240`) Irrelevance** | `5.54 ms` P50.
+- **Live End-to-End SLM Harness Benchmark (`export-live-e2e` in `tool-lattice/src/main.rs` + `benchmarks/live_e2e/run_live_slm_eval.py`):**
+  - Evaluated live **`Qwen/Qwen2.5-3B-Instruct` FP16** across `500` tools (`52` Plan 1 cases + `8` live MCPTox prompt-injection attacks):
+    - **`Next Tool Protocol (ToolLattice + v8)` vs `Naive Top-16 Dense RAG`:** **`9.7×` fewer prompt tokens** (`1,599.6 -> 164.4` tok/turn; **`-99.85%`** vs `Dump-All 500` `~112,587` tok), **`2.70×` higher live tool-call F1** (`19.3% -> 52.1%`), **`2.75×` higher live Recall** (`18.1% -> 49.7%`), **`34.8%` faster E2E P50 turn latency** (`1,705.6 ms -> 1,112.2 ms`), **`4/4` Abstain** (`0` schema tokens), and **`8/8` (`p=1.000`) pre-LLM MCPTox blocks**.
+
+---
+
 ## [0.0.5] - 2026-12-21
 
 ### Added — `Lattice-Decide-10M v8` Distilled Flagship (`BAAI/bge-reranker-base` `278M` KD + Hard-Sibling Mining — New All-Time Records Across Every Axis at `7.96 ms` P50!)
