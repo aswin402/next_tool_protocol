@@ -31,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Loop-2 Autonomous RSI Consolidation with Hard Pure-Rust Regression Gate (`model/lattice_decide/loop2_consolidate.py` + `model/tests/test_loop2_rsi.py`):**
   - Filters strictly execution-verified, non-quarantined, guard-clean Loop-1 traces, freezes `tok_emb`, `guard_head`, `sec_token`, `abstain_head`, `abs_token`, and `dh_norm_1` (`0.000000` safety/abstain parameter drift), runs EWC-anchored Selective-INT4 QAT consolidation with anchor replay, and gates atomic `.tld` hot-swap promotion on live Pure-Rust `eval-plan1-v4` checks (`8/8` MCPTox, `0/12` Clean-Sec FP, `4/4` Abstain, zero forgetting).
 - **C-ABI & WASM Header Sync:** Updated `tool-lattice/include/tool_lattice.h`, `tool-lattice/include/tool_lattice_wasm.d.ts`, `src/ffi.rs`, and `src/wasm_api.rs` to declare all `v4`/`v7`/`v8` neural exports and report exact `"dual_stream_v7"` architecture metadata.
+- **Documentation Refresh (`README.md`):** Rewrote `README.md` with a concise "What We Built" architecture & milestone summary (`v4` → `v8`), full live `Qwen2.5-3B` E2E + BFCL v3 + Disjoint `ToolRet-250` + RSI benchmark tables, `v8`/`v0.0.6` quickstart commands, Python/WASM SDK guides, MCP proxy sidecar setup, and updated repository map.
 
 ---
 
